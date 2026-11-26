@@ -1,0 +1,242 @@
+"""URL validation, short-link expansion, and canonical parser for map providers."""
+
+import re
+from urllib.parse import parse_qs, unquote, urlparse
+
+import httpx
+
+from reviews_agg.config import settings
+from reviews_agg.db.models import ProviderType
+from reviews_agg.providers.base import (
+    InvalidUrlError,
+    ResolvedLocationUrl,
+    UrlResolutionError,
+)
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+_TWOGIS_HOST_RE = re.compile(r"^(?:www\.)?2gis\.[a-z]{2,}(?:\.[a-z]{2,})?$")
+_TWOGIS_FIRM_RE = re.compile(r"/firm/(\d+)")
+
+_GOOGLE_HOST_RE = re.compile(r"^(?:www\.|maps\.)?google\.[a-z]{2,}(?:\.[a-z]{2,})?$")
+_GOOGLE_COORDS_RE = re.compile(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)")
+_GOOGLE_CHIJ_PARAM_RE = re.compile(r"^(ChIJ[A-Za-z0-9_-]+)$")
+_GOOGLE_CHIJ_DATA_RE = re.compile(r"!19s(ChIJ[A-Za-z0-9_-]+)")
+_GOOGLE_FTID_RE = re.compile(r"!1s(0x[0-9a-fA-F]+:0x[0-9a-fA-F]+)")
+_NUMERIC_ID_RE = re.compile(r"^(\d+)$")
+
+_YANDEX_HOSTS = frozenset({"yandex.ru", "yandex.com", "yandex.by", "yandex.kz"})
+_YANDEX_ORG_RE = re.compile(r"/org/(?:[^/]+/)?(\d+)")
+
+
+def _normalize_host(netloc: str) -> str:
+    host = netloc.lower().split(":", 1)[0]
+    return host.removeprefix("www.")
+
+
+def _validate_http_url(url: str) -> tuple[str, str]:
+    cleaned = url.strip()
+    if not cleaned:
+        raise InvalidUrlError("URL must not be empty.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise InvalidUrlError(f"Invalid HTTP(S) URL: {url!r}")
+    return cleaned, _normalize_host(parsed.netloc)
+
+
+def is_short_url(url: str) -> bool:
+    """Return True if the URL is a known short/redirect link for 2GIS, Google, or Yandex."""
+    cleaned, host = _validate_http_url(url)
+    parsed = urlparse(cleaned)
+    path = parsed.path
+
+    if host == "go.2gis.com":
+        return True
+    if host in {"maps.app.goo.gl", "g.page"}:
+        return True
+    if host == "goo.gl" and path.startswith("/maps"):
+        return True
+    if host == "ya.cc":
+        return True
+
+    base_yandex_host = host.removeprefix("maps.")
+    if base_yandex_host in _YANDEX_HOSTS and (path.startswith("/maps/-/") or path == "/maps/-"):
+        return True
+
+    return False
+
+
+async def expand_short_url(
+    url: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    timeout_sec: float | None = None,
+) -> str:
+    """Follow HTTP redirects via streaming GET and return the final resolved URL."""
+    cleaned, _ = _validate_http_url(url)
+    effective_timeout = (
+        timeout_sec if timeout_sec is not None else settings.DEFAULT_REQUEST_TIMEOUT_SEC
+    )
+    headers = {"User-Agent": DEFAULT_USER_AGENT}
+
+    try:
+        if client is not None:
+            async with client.stream(
+                "GET",
+                cleaned,
+                headers=headers,
+                follow_redirects=True,
+            ) as response:
+                response.raise_for_status()
+                return str(response.url)
+
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=effective_timeout,
+        ) as owned_client:
+            async with owned_client.stream("GET", cleaned, headers=headers) as response:
+                response.raise_for_status()
+                return str(response.url)
+    except httpx.HTTPError as exc:
+        raise UrlResolutionError(f"Failed to expand short URL {cleaned!r}: {exc}") from exc
+
+
+def _parse_2gis(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
+    parsed = urlparse(canonical_url)
+    match = _TWOGIS_FIRM_RE.search(parsed.path)
+    if not match:
+        raise InvalidUrlError(
+            f"Could not extract 2GIS firm ID from URL: {canonical_url!r}"
+        )
+    return ResolvedLocationUrl(
+        provider=ProviderType.TWOGIS,
+        raw_url=raw_url,
+        canonical_url=canonical_url,
+        external_place_id=match.group(1),
+    )
+
+
+def _parse_google(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
+    parsed = urlparse(canonical_url)
+    unquoted = unquote(canonical_url)
+    query_params = parse_qs(parsed.query)
+
+    place_id: str | None = None
+
+    for candidate in query_params.get("query_place_id", []):
+        chij_match = _GOOGLE_CHIJ_PARAM_RE.match(candidate)
+        if chij_match:
+            place_id = chij_match.group(1)
+            break
+
+    if place_id is None:
+        chij_data_match = _GOOGLE_CHIJ_DATA_RE.search(unquoted)
+        if chij_data_match:
+            place_id = chij_data_match.group(1)
+
+    if place_id is None:
+        ftid_match = _GOOGLE_FTID_RE.search(unquoted)
+        if ftid_match:
+            place_id = ftid_match.group(1)
+
+    if place_id is None:
+        for candidate in query_params.get("cid", []):
+            cid_match = _NUMERIC_ID_RE.match(candidate)
+            if cid_match:
+                place_id = cid_match.group(1)
+                break
+
+    if place_id is None:
+        raise InvalidUrlError(
+            f"Could not extract Google Maps place ID from URL: {canonical_url!r}"
+        )
+
+    latitude: float | None = None
+    longitude: float | None = None
+    coords_match = _GOOGLE_COORDS_RE.search(unquoted)
+    if coords_match:
+        latitude = float(coords_match.group(1))
+        longitude = float(coords_match.group(2))
+
+    return ResolvedLocationUrl(
+        provider=ProviderType.GOOGLE,
+        raw_url=raw_url,
+        canonical_url=canonical_url,
+        external_place_id=place_id,
+        latitude=latitude,
+        longitude=longitude,
+    )
+
+
+def _parse_yandex(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
+    parsed = urlparse(canonical_url)
+    query_params = parse_qs(parsed.query)
+
+    org_id: str | None = None
+    org_match = _YANDEX_ORG_RE.search(parsed.path)
+    if org_match:
+        org_id = org_match.group(1)
+    else:
+        for candidate in query_params.get("oid", []):
+            oid_match = _NUMERIC_ID_RE.match(candidate)
+            if oid_match:
+                org_id = oid_match.group(1)
+                break
+
+    if org_id is None:
+        raise InvalidUrlError(
+            f"Could not extract Yandex Maps organization ID from URL: {canonical_url!r}"
+        )
+
+    return ResolvedLocationUrl(
+        provider=ProviderType.YANDEX,
+        raw_url=raw_url,
+        canonical_url=canonical_url,
+        external_place_id=org_id,
+    )
+
+
+def parse_canonical_url(
+    canonical_url: str,
+    raw_url: str | None = None,
+) -> ResolvedLocationUrl:
+    """Parse provider, place ID, and optional pin coordinates from a canonical map URL."""
+    cleaned_canonical, host = _validate_http_url(canonical_url)
+    effective_raw = raw_url.strip() if raw_url is not None else cleaned_canonical
+    parsed = urlparse(cleaned_canonical)
+
+    if _TWOGIS_HOST_RE.match(host):
+        return _parse_2gis(cleaned_canonical, effective_raw)
+
+    if _GOOGLE_HOST_RE.match(host) and (
+        host.startswith("maps.google.") or parsed.path.startswith("/maps")
+    ):
+        return _parse_google(cleaned_canonical, effective_raw)
+
+    base_yandex_host = host.removeprefix("maps.")
+    if base_yandex_host in _YANDEX_HOSTS and (
+        host.startswith("maps.yandex.") or parsed.path.startswith("/maps")
+    ):
+        return _parse_yandex(cleaned_canonical, effective_raw)
+
+    raise InvalidUrlError(f"Unsupported map provider URL: {canonical_url!r}")
+
+
+async def resolve_url(
+    raw_url: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    timeout_sec: float | None = None,
+) -> ResolvedLocationUrl:
+    """Resolve a raw (possibly shortened) map URL into a canonical ResolvedLocationUrl."""
+    cleaned_raw, _ = _validate_http_url(raw_url)
+    canonical_url = (
+        await expand_short_url(cleaned_raw, client=client, timeout_sec=timeout_sec)
+        if is_short_url(cleaned_raw)
+        else cleaned_raw
+    )
+    return parse_canonical_url(canonical_url, raw_url=cleaned_raw)

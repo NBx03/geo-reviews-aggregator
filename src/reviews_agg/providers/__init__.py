@@ -1,1 +1,35 @@
-"""Map platform providers package."""
+"""Map platform providers package exports."""
+
+from reviews_agg.providers.base import (
+    BaseReviewProvider,
+    CaptchaRequiredError,
+    InvalidUrlError,
+    ProviderError,
+    ProviderParseError,
+    ProviderTimeoutError,
+    RateLimitError,
+    ResolvedLocationUrl,
+    UrlResolutionError,
+)
+from reviews_agg.providers.url_resolver import (
+    expand_short_url,
+    is_short_url,
+    parse_canonical_url,
+    resolve_url,
+)
+
+__all__ = [
+    "BaseReviewProvider",
+    "CaptchaRequiredError",
+    "InvalidUrlError",
+    "ProviderError",
+    "ProviderParseError",
+    "ProviderTimeoutError",
+    "RateLimitError",
+    "ResolvedLocationUrl",
+    "UrlResolutionError",
+    "expand_short_url",
+    "is_short_url",
+    "parse_canonical_url",
+    "resolve_url",
+]
