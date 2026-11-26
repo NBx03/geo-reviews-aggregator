@@ -1,0 +1,8 @@
+.venv/
+.env
+.playwright_profile/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+.DS_Store
