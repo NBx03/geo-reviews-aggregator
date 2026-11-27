@@ -70,11 +70,13 @@ def _make_raw_review(
 class TestTwoGisProviderFixturesAndMapping:
     """Tests using real saved 2GIS API responses and edge-case payloads."""
 
-    async def test_fetch_real_fixtures_with_catalog_403_fallback(self) -> None:
+    async def test_fetch_real_fixtures_skips_catalog_without_key(self) -> None:
         reviews_payload = _load_fixture("twogis_reviews_sample.json")
         ratings_payload = _load_fixture("twogis_ratings_sample.json")
+        catalog_called = False
 
         def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal catalog_called
             assert "Authorization" not in request.headers
             url = str(request.url)
             if "/3.0/branches/" in url and "/reviews" in url:
@@ -82,6 +84,7 @@ class TestTwoGisProviderFixturesAndMapping:
             if "/2.0/objects/" in url and "/ratings" in url:
                 return httpx.Response(200, json=ratings_payload)
             if "catalog.api.2gis.com" in url:
+                catalog_called = True
                 return httpx.Response(
                     200,
                     json={"meta": {"code": 403, "error": {"type": "forbidden"}}},
@@ -93,6 +96,7 @@ class TestTwoGisProviderFixturesAndMapping:
             provider = TwoGisProvider(client=client, page_delay_sec=0.0)
             result = await provider.fetch(SAMPLE_BRANCH_ID, SAMPLE_CANONICAL_URL)
 
+        assert not catalog_called
         assert result.summary.provider == ProviderType.TWOGIS
         assert result.summary.external_place_id == SAMPLE_BRANCH_ID
         assert result.summary.rating == Decimal("4.7")
@@ -113,6 +117,40 @@ class TestTwoGisProviderFixturesAndMapping:
         )
         assert edited_with_reply.official_reply is not None
         assert edited_with_reply.official_reply.author_name == "All week, столовая"
+
+    async def test_fetch_calls_catalog_when_catalog_key_configured(self) -> None:
+        reviews_payload = _load_fixture("twogis_reviews_sample.json")
+        ratings_payload = _load_fixture("twogis_ratings_sample.json")
+        catalog_called = False
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal catalog_called
+            url = str(request.url)
+            if "/3.0/branches/" in url and "/reviews" in url:
+                return httpx.Response(200, json=reviews_payload)
+            if "/2.0/objects/" in url and "/ratings" in url:
+                return httpx.Response(200, json=ratings_payload)
+            if "catalog.api.2gis.com" in url:
+                catalog_called = True
+                assert request.url.params.get("key") == "cat-key"
+                return httpx.Response(
+                    200,
+                    json={"meta": {"code": 403, "error": {"type": "forbidden"}}},
+                )
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(
+                catalog_api_key="cat-key",
+                client=client,
+                page_delay_sec=0.0,
+            )
+            result = await provider.fetch(SAMPLE_BRANCH_ID, SAMPLE_CANONICAL_URL)
+
+        assert catalog_called
+        assert result.summary.latitude == pytest.approx(55.010652)
+        assert result.summary.longitude == pytest.approx(82.942606)
 
     async def test_maps_photos_reply_flamp_no_text_and_edited_at_variants(self) -> None:
         reviews_payload = {

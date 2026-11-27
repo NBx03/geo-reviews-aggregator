@@ -170,11 +170,13 @@ class TwoGisProvider(BaseReviewProvider):
         self,
         *,
         api_key: str | None = None,
+        catalog_api_key: str | None = None,
         timeout_sec: float | None = None,
         page_delay_sec: float = 0.25,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.api_key = api_key or settings.TWOGIS_API_KEY or DEFAULT_TWOGIS_PUBLIC_KEY
+        self.catalog_api_key = catalog_api_key or settings.TWOGIS_CATALOG_API_KEY
         self.timeout_sec = (
             timeout_sec if timeout_sec is not None else settings.DEFAULT_REQUEST_TIMEOUT_SEC
         )
@@ -242,7 +244,7 @@ class TwoGisProvider(BaseReviewProvider):
         params = {
             "id": external_place_id,
             "fields": _CATALOG_FIELDS,
-            "key": self.api_key,
+            "key": self.catalog_api_key,
         }
         try:
             response = await client.get(url, params=params, headers=self._default_headers())
@@ -405,8 +407,17 @@ class TwoGisProvider(BaseReviewProvider):
             offset += _DEFAULT_PAGE_LIMIT
             page_index += 1
 
+        # /2.0/objects/{id}/ratings counts rated 2GIS evaluations only, whereas
+        # branch_reviews_count in /3.0/branches/{id}/reviews also includes unrated
+        # and partner reviews (e.g. Flamp/Otello), so ratings_count can be < reviews_count.
         ratings_count = await self._fetch_ratings_count(client, external_place_id)
-        parsed_address, lat, lon = await self._fetch_catalog_best_effort(client, external_place_id)
+        if self.catalog_api_key:
+            parsed_address, lat, lon = await self._fetch_catalog_best_effort(
+                client,
+                external_place_id,
+            )
+        else:
+            parsed_address, lat, lon = None, None, None
 
         if lat is None or lon is None:
             try:

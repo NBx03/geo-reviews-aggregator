@@ -45,6 +45,9 @@ def _configure_logging(verbose: bool) -> None:
         handlers=[RichHandler(console=err_console, rich_tracebacks=True)],
         force=True,
     )
+    if not verbose:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
