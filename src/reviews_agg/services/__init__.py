@@ -2,8 +2,10 @@
 
 from reviews_agg.services.geo import check_geo_mismatch, haversine_meters
 from reviews_agg.services.rating import calculate_weighted_rating
+from reviews_agg.services.sync_service import SyncService
 
 __all__ = [
+    "SyncService",
     "calculate_weighted_rating",
     "check_geo_mismatch",
     "haversine_meters",

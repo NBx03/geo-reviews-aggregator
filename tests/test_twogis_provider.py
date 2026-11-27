@@ -154,6 +154,22 @@ class TestTwoGisProviderFixturesAndMapping:
                     text="   ",
                     date_created="2026-01-15T10:00:00+00:00",
                 ),
+                {
+                    **_make_raw_review(
+                        "rev_media_field",
+                        text="Фото через media",
+                        date_created="2026-01-14T10:00:00+00:00",
+                    ),
+                    "photos": None,
+                    "media": [
+                        {
+                            "preview_urls": {
+                                "320x": "https://cdn.2gis.com/media_320.jpg",
+                                "1920x": "https://cdn.2gis.com/media_1920.jpg",
+                            }
+                        }
+                    ],
+                },
             ],
         }
 
@@ -170,7 +186,7 @@ class TestTwoGisProviderFixturesAndMapping:
             provider = TwoGisProvider(client=client, page_delay_sec=0.0)
             result = await provider.fetch("123", "https://2gis.ru/firm/123")
 
-        r1, r2, r3 = result.reviews
+        r1, r2, r3, r4 = result.reviews
         assert r1.text == "Вкусный кофе!"
         assert r1.edited_at == datetime(2026, 2, 2, 12, 0, tzinfo=UTC)
         assert r1.author_avatar_url == "https://cdn.2gis.com/avatar_320.jpg"
@@ -188,6 +204,10 @@ class TestTwoGisProviderFixturesAndMapping:
         assert r2.edited_at is None  # identical to published_at
 
         assert r3.text is None
+
+        assert len(r4.photos) == 1
+        assert r4.photos[0].url == "https://cdn.2gis.com/media_1920.jpg"
+        assert r4.photos[0].preview_url == "https://cdn.2gis.com/media_320.jpg"
 
 
 class TestTwoGisPaginationDeltaAndLimits:

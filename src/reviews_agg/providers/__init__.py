@@ -11,6 +11,7 @@ from reviews_agg.providers.base import (
     ResolvedLocationUrl,
     UrlResolutionError,
 )
+from reviews_agg.providers.google import GoogleMapsProvider
 from reviews_agg.providers.twogis import TwoGisProvider
 from reviews_agg.providers.url_resolver import (
     expand_short_url,
@@ -18,10 +19,12 @@ from reviews_agg.providers.url_resolver import (
     parse_canonical_url,
     resolve_url,
 )
+from reviews_agg.providers.yandex import YandexMapsProvider
 
 __all__ = [
     "BaseReviewProvider",
     "CaptchaRequiredError",
+    "GoogleMapsProvider",
     "InvalidUrlError",
     "ProviderError",
     "ProviderParseError",
@@ -30,6 +33,7 @@ __all__ = [
     "ResolvedLocationUrl",
     "TwoGisProvider",
     "UrlResolutionError",
+    "YandexMapsProvider",
     "expand_short_url",
     "is_short_url",
     "parse_canonical_url",

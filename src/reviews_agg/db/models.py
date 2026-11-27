@@ -265,7 +265,10 @@ class Review(Base):
         server_default=sa_text("'[]'::jsonb"),
         nullable=False,
     )
-    official_reply: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    official_reply: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True),
+        nullable=True,
+    )
     raw_payload: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         default=dict,
