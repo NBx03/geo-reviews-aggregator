@@ -29,6 +29,18 @@ class TestParseCanonicalUrl:
         assert resolved.provider == ProviderType.TWOGIS
         assert resolved.external_place_id == "70000001055123456"
 
+    def test_2gis_extracts_lon_lat_from_path_and_ignores_m_param(self) -> None:
+        url = (
+            "https://2gis.ru/novosibirsk/firm/70000001097251498/"
+            "82.942606%2C55.010652/tab/reviews?m=82.941935%2C55.010307%2F17.08"
+        )
+        resolved = parse_canonical_url(url)
+
+        assert resolved.provider == ProviderType.TWOGIS
+        assert resolved.external_place_id == "70000001097251498"
+        assert resolved.longitude == pytest.approx(82.942606)
+        assert resolved.latitude == pytest.approx(55.010652)
+
     def test_google_prefers_pin_3d_4d_over_camera_at_coords_and_extracts_ftid(self) -> None:
         url = (
             "https://www.google.com/maps/place/Skuratov+Coffee/@54.8400,83.0900,17z/"

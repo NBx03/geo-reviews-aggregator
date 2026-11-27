@@ -21,6 +21,7 @@ DEFAULT_USER_AGENT = (
 
 _TWOGIS_HOST_RE = re.compile(r"^(?:www\.)?2gis\.[a-z]{2,}(?:\.[a-z]{2,})?$")
 _TWOGIS_FIRM_RE = re.compile(r"/firm/(\d+)")
+_TWOGIS_FIRM_COORDS_RE = re.compile(r"/firm/\d+/(-?\d+\.\d+),(-?\d+\.\d+)")
 
 _GOOGLE_HOST_RE = re.compile(r"^(?:www\.|maps\.)?google\.[a-z]{2,}(?:\.[a-z]{2,})?$")
 _GOOGLE_COORDS_RE = re.compile(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)")
@@ -107,16 +108,27 @@ async def expand_short_url(
 
 def _parse_2gis(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
     parsed = urlparse(canonical_url)
-    match = _TWOGIS_FIRM_RE.search(parsed.path)
+    unquoted_path = unquote(parsed.path)
+    match = _TWOGIS_FIRM_RE.search(unquoted_path)
     if not match:
         raise InvalidUrlError(
             f"Could not extract 2GIS firm ID from URL: {canonical_url!r}"
         )
+
+    latitude: float | None = None
+    longitude: float | None = None
+    coords_match = _TWOGIS_FIRM_COORDS_RE.search(unquoted_path)
+    if coords_match:
+        longitude = float(coords_match.group(1))
+        latitude = float(coords_match.group(2))
+
     return ResolvedLocationUrl(
         provider=ProviderType.TWOGIS,
         raw_url=raw_url,
         canonical_url=canonical_url,
         external_place_id=match.group(1),
+        latitude=latitude,
+        longitude=longitude,
     )
 
 

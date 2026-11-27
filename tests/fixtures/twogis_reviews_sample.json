@@ -1,0 +1,783 @@
+{
+  "meta": {
+    "branch_rating": 4.7,
+    "branch_rating_is_confirmed": false,
+    "branch_reviews_count": 12,
+    "providers": [
+      {
+        "is_reviewable": true,
+        "tag": "flamp"
+      },
+      {
+        "is_reviewable": true,
+        "tag": "2gis"
+      },
+      {
+        "is_reviewable": true,
+        "tag": "otello"
+      },
+      {
+        "is_reviewable": true,
+        "tag": "booking"
+      },
+      {
+        "is_reviewable": true,
+        "tag": "netmonet"
+      },
+      {
+        "is_reviewable": true,
+        "tag": "tbank"
+      },
+      {
+        "is_reviewable": true,
+        "tag": "sbertips"
+      },
+      {
+        "is_reviewable": true,
+        "tag": "avito"
+      }
+    ],
+    "total_count": 12
+  },
+  "reviews": [
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2026-09-25T18:26:48.606587+07:00",
+      "date_edited": "2026-09-25T18:26:53.900663+07:00",
+      "hiding_reason": "Запрещается публиковать об одной компании несколько одинаковых отзывов подряд или писать одинаковые отзывы (дубли) обо всех филиалах одной компании или о разных компаниях.",
+      "hiding_type": "unrated_manual",
+      "id": "299737974",
+      "is_hidden": false,
+      "is_rated": false,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Норм",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Слава К",
+        "id": "96450685",
+        "last_name": null,
+        "name": "Слава К",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "2gis",
+        "public_id": "b58c5a8a8c8c446fb04ab0f1988f4c42",
+        "reviews_count": 24,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 1,
+      "date_created": "2025-11-26T17:11:37.186825+07:00",
+      "date_edited": "2025-11-27T07:11:29.901504+07:00",
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "202290065",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": {
+        "date_created": "2025-11-27T08:17:59.113996+07:00",
+        "id": "57496291",
+        "logo_preview_urls": {},
+        "org_name": "All week, столовая",
+        "text": "Добрый день, Ксения! Очень приятно слышать от вас такие тёплые слова! Обязательно поблагодарю Елизавету за работу! А вашей маме - скорейшего выздоровления!\nС уважением, Денис Новиков. Директор сети столовых и буфетов All Week"
+      },
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Навещаю маму в больнице, в которой находится данное заведение, еду с другого конца города тороплюсь, чтобы успеть купить тут кофе! Один из самых вкусных во всём городе! ❤ \nНесмотря на то, что прихожу иногда под закрытие, девушка по Имени Елизавета, которая тут работает, встречает всегда с улыбкой, чувствуется что тебе рады. \n\nДаже когда маму выпишут, всё равно буду приезжать сюда за кофе просто так",
+      "trust_factors": {
+        "factors": [
+          {
+            "caption": "1 посещение",
+            "icon": "https://cachizer1.2gis.com/reviews-logos/0a13e48a-4335-4988-b02a-f0b2e77c3a5f.png?h={height}&w={width}",
+            "last_visit": "2025-11-26T10:04:00.0Z",
+            "type": "location_visit",
+            "visits_count": 1
+          }
+        ],
+        "trust_info": {
+          "caption": "1 посещение",
+          "confirmed_caption": "Отзыв подтверждён"
+        }
+      },
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Ксения .",
+        "id": "85744461",
+        "last_name": null,
+        "name": "Ксения .",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "2gis",
+        "public_id": "87f82a3d0657483f97eefae6c6ecb72a",
+        "reviews_count": 3,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 1,
+      "date_created": "2025-11-14T16:37:27.826506+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "199742467",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": {
+        "date_created": "2025-11-16T22:03:27.861684+07:00",
+        "id": "56912659",
+        "logo_preview_urls": {},
+        "org_name": "All week, столовая",
+        "text": "Добрый вечер, Анастасия!\nПодскажите пожалуйста в какой день вы пришли и было закрыто до 17-00.\nПровожу расследование данного инцидента."
+      },
+      "provider": "2gis",
+      "rating": 1,
+      "region_id": 1,
+      "source": null,
+      "text": "Закрыты раньше 17",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Анастасия Раймыш",
+        "id": "50212858",
+        "last_name": null,
+        "name": "Анастасия Раймыш",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "2gis",
+        "public_id": "8b082e784ca3418b875f536d4c2d25be",
+        "reviews_count": 19,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 1,
+      "date_created": "2025-10-02T11:21:22.925016+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "190197308",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": {
+        "date_created": "2025-10-02T14:18:51.605451+07:00",
+        "id": "54461734",
+        "logo_preview_urls": {},
+        "org_name": "All week, столовая",
+        "text": "Огромное спасибо за ваш теплый отзыв! Мы очень рады, что вы оценили наш кофе и работу персонала. Для нас важно, чтобы каждый гость чувствовал себя комфортно и получал удовольствие от нашей продукции. Мы постоянно работаем над качеством кофе и сервиса, чтобы радовать вас снова и снова. Будем рады видеть вас в числе наших постоянных клиентов!\nС уважением, Денис Новиков Директор AllWeek"
+      },
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Делают вкусный кофе, продукция вся свежая. Приветливый персонал)",
+      "trust_factors": {
+        "factors": [
+          {
+            "caption": "2 посещения",
+            "icon": "https://cachizer1.2gis.com/reviews-logos/0a13e48a-4335-4988-b02a-f0b2e77c3a5f.png?h={height}&w={width}",
+            "last_visit": "2025-10-02T11:20:38.0Z",
+            "type": "location_visit",
+            "visits_count": 2
+          }
+        ],
+        "trust_info": {
+          "caption": "2 посещения",
+          "confirmed_caption": "Отзыв подтверждён"
+        }
+      },
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Евгения Кузнецова",
+        "id": "21992460",
+        "last_name": null,
+        "name": "Евгения Кузнецова",
+        "photo_preview_urls": {
+          "1920x": "https://i8.photo.2gis.com/images/profile/30258560180416338_14e3_1920x.jpg",
+          "320x": "https://i8.photo.2gis.com/images/profile/30258560180416338_14e3_320x.jpg",
+          "640x": "https://i8.photo.2gis.com/images/profile/30258560180416338_14e3_640x.jpg",
+          "64x64": "https://i8.photo.2gis.com/images/profile/30258560180416338_14e3_64x64.jpg",
+          "url": "https://i8.photo.2gis.com/images/profile/30258560180416338_14e3.jpg"
+        },
+        "provider": "2gis",
+        "public_id": "e92b7242a9654ab9b7c6a2e984eaea24",
+        "reviews_count": 5,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2025-07-11T16:36:41.981182+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "170987135",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Очень вкусный кофе",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Jasmina",
+        "id": "24698485",
+        "last_name": null,
+        "name": "Jasmina",
+        "photo_preview_urls": {
+          "1920x": "https://i1.photo.2gis.com/images/profile/30258560050911547_37dc_1920x.jpg",
+          "320x": "https://i1.photo.2gis.com/images/profile/30258560050911547_37dc_320x.jpg",
+          "640x": "https://i1.photo.2gis.com/images/profile/30258560050911547_37dc_640x.jpg",
+          "64x64": "https://i1.photo.2gis.com/images/profile/30258560050911547_37dc_64x64.jpg",
+          "url": "https://i1.photo.2gis.com/images/profile/30258560050911547_37dc.jpg"
+        },
+        "provider": "2gis",
+        "public_id": "2c25efe28281415fb67553ea5c248cdf",
+        "reviews_count": 10,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2025-07-09T19:56:29.867392+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "170610335",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "очень понравилось !\nпродукция свежая и вкусная\nперсонал понимающий и вежливый",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Александр Пичугин",
+        "id": "78213450",
+        "last_name": null,
+        "name": "Александр Пичугин",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "2gis",
+        "public_id": "a61379a4dcfb4228b043e16152518f8e",
+        "reviews_count": 4,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2025-05-25T21:22:49.687859+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "160663515",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Замечательное место, уютное чистое, приятно заходить в заведение. Продавец Елизавета спасибо вам, отзывчивая, всегда поможет с выбором, всем рекомендую 👍",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Светлана Лазарева",
+        "id": "39763966",
+        "last_name": null,
+        "name": "Светлана Лазарева",
+        "photo_preview_urls": {
+          "1920x": "https://i3.photo.2gis.com/images/profile/30258560325647834_da89_1920x.jpg",
+          "320x": "https://i3.photo.2gis.com/images/profile/30258560325647834_da89_320x.jpg",
+          "640x": "https://i3.photo.2gis.com/images/profile/30258560325647834_da89_640x.jpg",
+          "64x64": "https://i3.photo.2gis.com/images/profile/30258560325647834_da89_64x64.jpg",
+          "url": "https://i3.photo.2gis.com/images/profile/30258560325647834_da89.jpg"
+        },
+        "provider": "2gis",
+        "public_id": "43c4d3a999f541beaf05c3f528f4a7ab",
+        "reviews_count": 1,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2025-05-25T19:31:02.924953+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "160642188",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Прекрасное место🥰 все очень вкусно)))\nИ уютно🫶🏼",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Анастасия Кузнецова",
+        "id": "73577996",
+        "last_name": null,
+        "name": "Анастасия Кузнецова",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "2gis",
+        "public_id": "a306d70e4cee4b3782ff7c472f20a30d",
+        "reviews_count": 2,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2025-05-25T19:16:04.498182+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "160639236",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Зашла купить покушать , всё понравилось,всё свежее и вкусное )\nОбслуживание на высшем уровне ,никто не нагрубит и не пошлет ,разговаривают вежливо !\nЗаходите не пожалеете,отличное место !!",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Таня …",
+        "id": "57256526",
+        "last_name": null,
+        "name": "Таня …",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "2gis",
+        "public_id": "60a6c1e50a724d5f9dfee1897f520a18",
+        "reviews_count": 6,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2025-05-25T19:04:52.212485+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "160637014",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Отличное место, уютно и приветливоприветливо, с удовольствием приду ещё раз!",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Фил Ф",
+        "id": "74709996",
+        "last_name": null,
+        "name": "Фил Ф",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "2gis",
+        "public_id": "1fd10d556e324b18ad6912d4cd01f820",
+        "reviews_count": 1,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": null,
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2025-05-25T18:12:01.955383+07:00",
+      "date_edited": "2025-05-25T18:12:13.230978+07:00",
+      "emojis": [
+        {
+          "count": 1,
+          "date_created": "2025-05-25T18:12:01.955383+07:00",
+          "id": "green_heart",
+          "is_liked": false,
+          "items": [
+            {
+              "date_created": "2025-05-25T18:57:02.0Z",
+              "user": {
+                "id": "74709996",
+                "name": "Фил Ф",
+                "photo_preview_urls": {
+                  "1920x": "",
+                  "320x": "",
+                  "640x": "",
+                  "64x64": "",
+                  "url": ""
+                },
+                "public_id": "1fd10d556e324b18ad6912d4cd01f820"
+              }
+            }
+          ]
+        }
+      ],
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "160626776",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 1,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "2gis",
+      "rating": 5,
+      "region_id": 1,
+      "source": null,
+      "text": "Очень хорошее место, продавец Елизавета доброжелательная, варит прекрасный кофе, помогает с выбором, очень вежливая, приду с удовольствием ещё и не раз!",
+      "url": "",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Анастасия Донцова",
+        "id": "74706754",
+        "last_name": null,
+        "name": "Анастасия Донцова",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "2gis",
+        "public_id": "9ef0beb4c8fd4ad4b43ade075a49b847",
+        "reviews_count": 3,
+        "url": ""
+      }
+    },
+    {
+      "additional_data": {
+        "external_id": "108992106_review_39457140",
+        "filtered_facts": null,
+        "has_unresolved_complaints": false,
+        "ip": "",
+        "is_liked": null,
+        "is_unrated_permanently": null,
+        "pin_status": "none",
+        "status_history": [],
+        "user_agent": ""
+      },
+      "comments_count": 0,
+      "date_created": "2025-05-20T15:35:07.605+07:00",
+      "date_edited": null,
+      "hiding_reason": null,
+      "hiding_type": null,
+      "id": "287863209",
+      "is_hidden": false,
+      "is_rated": true,
+      "likes_count": 0,
+      "media": [],
+      "object": {
+        "id": "70000001097251498",
+        "type": "branch"
+      },
+      "official_answer": null,
+      "provider": "tbank",
+      "provider_data": {
+        "caption": "Т-Банк",
+        "icon_url": "https://cachizer1.2gis.com/reviews-logos/5f55274a-4701-4657-a4d1-384269c98bde.png?h={height}&w={width}"
+      },
+      "rating": 4,
+      "region_id": 1,
+      "source": null,
+      "text": "Не всегда вес порции  соответствует ценнику",
+      "trust_factors": {
+        "factors": [
+          {
+            "caption": "Т-Банк",
+            "icon": "https://cachizer3.2gis.com/reviews-logos/dd38d673-d4f5-4fcf-a722-64232f60c80b.png?h={height}&w={width}",
+            "transaction_provider": "tbank",
+            "type": "transaction_confirmation"
+          }
+        ],
+        "trust_info": {
+          "caption": "Т-Банк",
+          "confirmed_caption": "Отзыв подтверждён"
+        }
+      },
+      "url": "https://www.tinkoff.ru/reviews/?channel=2gis&external_source=2gis",
+      "user": {
+        "additional_data": {
+          "email": null
+        },
+        "first_name": "Елена С.",
+        "id": "14889630737952868145",
+        "last_name": null,
+        "name": "Елена С.",
+        "photo_preview_urls": {
+          "1920x": "",
+          "320x": "",
+          "640x": "",
+          "64x64": "",
+          "url": ""
+        },
+        "provider": "tbank",
+        "public_id": null,
+        "reviews_count": 1,
+        "url": ""
+      }
+    }
+  ]
+}

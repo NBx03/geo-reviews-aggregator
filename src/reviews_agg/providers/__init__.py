@@ -11,6 +11,7 @@ from reviews_agg.providers.base import (
     ResolvedLocationUrl,
     UrlResolutionError,
 )
+from reviews_agg.providers.twogis import TwoGisProvider
 from reviews_agg.providers.url_resolver import (
     expand_short_url,
     is_short_url,
@@ -27,6 +28,7 @@ __all__ = [
     "ProviderTimeoutError",
     "RateLimitError",
     "ResolvedLocationUrl",
+    "TwoGisProvider",
     "UrlResolutionError",
     "expand_short_url",
     "is_short_url",

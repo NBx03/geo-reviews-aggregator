@@ -1,0 +1,377 @@
+"""Offline unit tests for TwoGisProvider using saved fixtures and httpx.MockTransport."""
+
+import json
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from reviews_agg.db.models import ProviderType
+from reviews_agg.providers import (
+    ProviderParseError,
+    ProviderTimeoutError,
+    RateLimitError,
+    TwoGisProvider,
+)
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+SAMPLE_CANONICAL_URL = (
+    "https://2gis.ru/novosibirsk/firm/70000001097251498/"
+    "82.942606%2C55.010652/tab/reviews?m=82.941935%2C55.010307%2F17.08"
+)
+SAMPLE_BRANCH_ID = "70000001097251498"
+
+
+def _load_fixture(name: str) -> dict[str, Any]:
+    return json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8"))
+
+
+def _make_raw_review(
+    review_id: str,
+    *,
+    rating: int = 5,
+    text: str | None = "Отлично",
+    date_created: str = "2026-01-10T12:00:00+07:00",
+    date_edited: str | None = None,
+    provider: str = "2gis",
+    photos: list[dict[str, Any]] | None = None,
+    official_answer: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": review_id,
+        "rating": rating,
+        "text": text,
+        "date_created": date_created,
+        "date_edited": date_edited,
+        "provider": provider,
+        "likes_count": 2,
+        "comments_count": 1,
+        "is_hidden": False,
+        "hiding_reason": None,
+        "is_rated": True,
+        "trust_factors": [{"code": "verified_visit", "title": "Подтверждённый визит"}],
+        "user": {
+            "name": "Тестовый Пользователь",
+            "reviews_count": 7,
+            "photo_preview_urls": {
+                "64x64": "https://cdn.2gis.com/avatar_64.jpg",
+                "320x": "https://cdn.2gis.com/avatar_320.jpg",
+                "url": "",
+            },
+        },
+        "photos": photos or [],
+        "official_answer": official_answer,
+    }
+
+
+class TestTwoGisProviderFixturesAndMapping:
+    """Tests using real saved 2GIS API responses and edge-case payloads."""
+
+    async def test_fetch_real_fixtures_with_catalog_403_fallback(self) -> None:
+        reviews_payload = _load_fixture("twogis_reviews_sample.json")
+        ratings_payload = _load_fixture("twogis_ratings_sample.json")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert "Authorization" not in request.headers
+            url = str(request.url)
+            if "/3.0/branches/" in url and "/reviews" in url:
+                return httpx.Response(200, json=reviews_payload)
+            if "/2.0/objects/" in url and "/ratings" in url:
+                return httpx.Response(200, json=ratings_payload)
+            if "catalog.api.2gis.com" in url:
+                return httpx.Response(
+                    200,
+                    json={"meta": {"code": 403, "error": {"type": "forbidden"}}},
+                )
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(client=client, page_delay_sec=0.0)
+            result = await provider.fetch(SAMPLE_BRANCH_ID, SAMPLE_CANONICAL_URL)
+
+        assert result.summary.provider == ProviderType.TWOGIS
+        assert result.summary.external_place_id == SAMPLE_BRANCH_ID
+        assert result.summary.rating == Decimal("4.7")
+        assert result.summary.ratings_count == 29
+        assert result.summary.reviews_count == 12
+        assert result.summary.latitude == pytest.approx(55.010652)
+        assert result.summary.longitude == pytest.approx(82.942606)
+        assert result.summary.parsed_address is None
+        assert len(result.reviews) == 12
+
+        edited_with_reply = next(r for r in result.reviews if r.external_review_id == "202290065")
+        assert edited_with_reply.rating == 5
+        assert edited_with_reply.published_at == datetime(
+            2025, 11, 26, 10, 11, 37, 186825, tzinfo=UTC
+        )
+        assert edited_with_reply.edited_at == datetime(
+            2025, 11, 27, 0, 11, 29, 901504, tzinfo=UTC
+        )
+        assert edited_with_reply.official_reply is not None
+        assert edited_with_reply.official_reply.author_name == "All week, столовая"
+
+    async def test_maps_photos_reply_flamp_no_text_and_edited_at_variants(self) -> None:
+        reviews_payload = {
+            "meta": {
+                "branch_rating": 4.5,
+                "branch_reviews_count": 4,
+                "total_count": 4,
+            },
+            "reviews": [
+                _make_raw_review(
+                    "rev_photos_reply",
+                    text="  Вкусный кофе!  ",
+                    date_created="2026-02-01T10:00:00+00:00",
+                    date_edited="2026-02-02T12:00:00+00:00",
+                    photos=[
+                        {
+                            "url": "https://cdn.2gis.com/photo_full.jpg",
+                            "preview_urls": {
+                                "320x": "https://cdn.2gis.com/photo_320.jpg",
+                                "640x": "https://cdn.2gis.com/photo_640.jpg",
+                            },
+                        }
+                    ],
+                    official_answer={
+                        "text": "  Спасибо за отзыв! ",
+                        "date_created": "2026-02-03T09:00:00+00:00",
+                        "org_name": "Кофейня",
+                    },
+                ),
+                _make_raw_review(
+                    "rev_flamp",
+                    provider="flamp",
+                    text="Пришёл с флампа",
+                    date_created="2026-01-20T10:00:00+00:00",
+                    date_edited="2026-01-20T10:00:00+00:00",
+                ),
+                _make_raw_review(
+                    "rev_no_text",
+                    text="   ",
+                    date_created="2026-01-15T10:00:00+00:00",
+                ),
+            ],
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "/reviews" in url:
+                return httpx.Response(200, json=reviews_payload)
+            if "/ratings" in url:
+                return httpx.Response(200, json={"ratings": {"5": 4}})
+            return httpx.Response(403)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(client=client, page_delay_sec=0.0)
+            result = await provider.fetch("123", "https://2gis.ru/firm/123")
+
+        r1, r2, r3 = result.reviews
+        assert r1.text == "Вкусный кофе!"
+        assert r1.edited_at == datetime(2026, 2, 2, 12, 0, tzinfo=UTC)
+        assert r1.author_avatar_url == "https://cdn.2gis.com/avatar_320.jpg"
+        assert r1.author_meta.reviews_count == 7
+        assert r1.author_meta.badges == ["Подтверждённый визит"]
+        assert r1.author_meta.extra["likes_count"] == 2
+        assert len(r1.photos) == 1
+        assert r1.photos[0].url == "https://cdn.2gis.com/photo_full.jpg"
+        assert r1.photos[0].preview_url == "https://cdn.2gis.com/photo_320.jpg"
+        assert r1.official_reply is not None
+        assert r1.official_reply.text == "Спасибо за отзыв!"
+        assert r1.official_reply.author_name == "Кофейня"
+
+        assert r2.author_meta.source_platform == "flamp"
+        assert r2.edited_at is None  # identical to published_at
+
+        assert r3.text is None
+
+
+class TestTwoGisPaginationDeltaAndLimits:
+    """Tests for multi-page pagination, deduplication, delta stop, and max_reviews."""
+
+    async def test_multipage_pagination_and_deduplication(self) -> None:
+        page1_reviews = [
+            _make_raw_review(f"id_{i}", date_created=f"2026-02-{28 - i:02d}T10:00:00+00:00")
+            for i in range(1, 51)
+        ]
+        # Page 2 repeats id_50 due to pagination shift and adds id_51, id_52
+        page2_reviews = [
+            _make_raw_review("id_50", date_created="2026-01-01T10:00:00+00:00"),
+            _make_raw_review("id_51", date_created="2025-12-30T10:00:00+00:00"),
+            _make_raw_review("id_52", date_created="2025-12-29T10:00:00+00:00"),
+        ]
+        # Note: use valid ISO dates on page 1
+        for idx, item in enumerate(page1_reviews):
+            day = 28 - (idx % 28)
+            month = 2 if idx < 28 else 1
+            item["date_created"] = f"2026-{month:02d}-{day:02d}T10:00:00+00:00"
+
+        review_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal review_calls
+            url = str(request.url)
+            if "/reviews" in url:
+                review_calls += 1
+                offset = int(request.url.params.get("offset", "0"))
+                if offset == 0:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "meta": {
+                                "branch_rating": 4.8,
+                                "branch_reviews_count": 52,
+                                "total_count": 52,
+                            },
+                            "reviews": page1_reviews,
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta": {
+                            "branch_rating": 4.8,
+                            "branch_reviews_count": 52,
+                            "total_count": 52,
+                        },
+                        "reviews": page2_reviews,
+                    },
+                )
+            if "/ratings" in url:
+                return httpx.Response(200, json={"ratings": {"5": 60}})
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(client=client, page_delay_sec=0.0)
+            result = await provider.fetch("123", "https://2gis.ru/firm/123")
+
+        assert review_calls == 2
+        assert len(result.reviews) == 52
+        assert len({r.external_review_id for r in result.reviews}) == 52
+
+    async def test_delta_mode_stops_without_requesting_next_page(self) -> None:
+        since_dt = datetime(2026, 2, 10, 0, 0, tzinfo=UTC)
+        page1 = [
+            _make_raw_review("new_1", date_created="2026-02-15T10:00:00+00:00"),
+            _make_raw_review(
+                "edited_new",
+                date_created="2025-12-01T10:00:00+00:00",
+                date_edited="2026-02-12T10:00:00+00:00",
+            ),
+            _make_raw_review("old_1", date_created="2026-02-01T10:00:00+00:00"),
+        ]
+        review_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal review_calls
+            url = str(request.url)
+            if "/reviews" in url:
+                review_calls += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta": {
+                            "branch_rating": 4.6,
+                            "branch_reviews_count": 100,
+                            "total_count": 100,
+                            "next_link": "https://public-api.reviews.2gis.com/3.0/branches/123/reviews?offset=50",
+                        },
+                        "reviews": page1,
+                    },
+                )
+            if "/ratings" in url:
+                return httpx.Response(200, json={"ratings": {"5": 100}})
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(client=client, page_delay_sec=0.0)
+            result = await provider.fetch(
+                "123",
+                "https://2gis.ru/firm/123",
+                since_dt=since_dt,
+            )
+
+        assert review_calls == 1
+        assert [r.external_review_id for r in result.reviews] == ["new_1", "edited_new"]
+
+    async def test_max_reviews_truncates_and_stops_pagination(self) -> None:
+        page1 = [
+            _make_raw_review(f"rev_{i}", date_created=f"2026-02-{20 - i:02d}T10:00:00+00:00")
+            for i in range(1, 6)
+        ]
+        review_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal review_calls
+            url = str(request.url)
+            if "/reviews" in url:
+                review_calls += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta": {
+                            "branch_rating": 5.0,
+                            "branch_reviews_count": 20,
+                            "total_count": 20,
+                            "next_link": "https://public-api.reviews.2gis.com/3.0/branches/123/reviews?offset=50",
+                        },
+                        "reviews": page1,
+                    },
+                )
+            if "/ratings" in url:
+                return httpx.Response(200, json={"ratings": {"5": 20}})
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(client=client, page_delay_sec=0.0)
+            result = await provider.fetch("123", "https://2gis.ru/firm/123", max_reviews=3)
+
+        assert review_calls == 1
+        assert [r.external_review_id for r in result.reviews] == ["rev_1", "rev_2", "rev_3"]
+
+
+class TestTwoGisErrorHandling:
+    """Tests for HTTP 429, timeouts, and malformed JSON responses."""
+
+    async def test_429_raises_rate_limit_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(429, request=request)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(client=client, page_delay_sec=0.0)
+            with pytest.raises(RateLimitError) as exc_info:
+                await provider.fetch("123", "https://2gis.ru/firm/123")
+
+        assert exc_info.value.code == "RATE_LIMIT"
+
+    async def test_timeout_raises_provider_timeout_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Timed out", request=request)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(client=client, page_delay_sec=0.0)
+            with pytest.raises(ProviderTimeoutError) as exc_info:
+                await provider.fetch("123", "https://2gis.ru/firm/123")
+
+        assert exc_info.value.code == "TIMEOUT"
+
+    async def test_invalid_json_raises_provider_parse_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text="<html>not json</html>", request=request)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(client=client, page_delay_sec=0.0)
+            with pytest.raises(ProviderParseError) as exc_info:
+                await provider.fetch("123", "https://2gis.ru/firm/123")
+
+        assert exc_info.value.code == "PARSE_ERROR"
