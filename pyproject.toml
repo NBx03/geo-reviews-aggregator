@@ -13,6 +13,7 @@ dependencies = [
     "typer>=0.13.0",
     "rich>=13.9.0",
     "tenacity>=9.0.0",
+    "playwright>=1.49.0",
 ]
 
 [project.scripts]

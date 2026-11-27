@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     YANDEX_CAPTCHA_MODE: Literal["interactive", "solver", "fail"] = "interactive"
     YANDEX_PROFILE_DIR: str = ".playwright_profile/yandex"
     CAPTCHA_SOLVER_API_KEY: str | None = None
+    PLAYWRIGHT_HEADLESS: bool = True
+    GOOGLE_MAPS_LOCALE: str = "ru"
     LOG_LEVEL: str = "INFO"
 
     @field_validator(
