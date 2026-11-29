@@ -188,6 +188,18 @@ class LocationSource(Base):
         nullable=True,
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rating_breakdown: Mapped[dict[str, int]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=sa_text("'{}'::jsonb"),
+        nullable=False,
+    )
+    source_metadata: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=sa_text("'{}'::jsonb"),
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

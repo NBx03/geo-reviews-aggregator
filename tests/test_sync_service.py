@@ -1,10 +1,14 @@
 """Integration tests for SyncService and repositories against live PostgreSQL."""
 
+import json
+import random
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -12,6 +16,7 @@ from sqlalchemy.pool import NullPool
 
 from reviews_agg.config import settings
 from reviews_agg.db.models import Organization, ProviderType, SyncMode, SyncStatus
+from reviews_agg.providers import TwoGisProvider
 from reviews_agg.providers.base import BaseReviewProvider, CaptchaRequiredError
 from reviews_agg.repositories import get_location_with_sources, list_reviews, list_sync_runs
 from reviews_agg.schemas.domain import (
@@ -19,6 +24,8 @@ from reviews_agg.schemas.domain import (
     NormalizedSummary,
     OfficialReply,
     ProviderFetchResult,
+    ReviewFact,
+    SourceMetadata,
 )
 from reviews_agg.services import SyncService
 
@@ -393,5 +400,110 @@ class TestSyncServiceIntegration:
                 assert refreshed is not None
                 assert refreshed.sources[0].reviews_count == 2
                 assert refreshed.total_reviews_count == 2
+        finally:
+            await _cleanup_org(session_factory, org_name)
+
+    async def test_persists_rating_breakdown_metadata_address_and_discovers_branches(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        org_name = f"Test Org Metadata {uuid4()}"
+        base_id = random.randint(910000000000000, 989999999999999)
+        id_main = str(base_id)
+        id_second = str(base_id + 1)
+
+        def rich_2gis(place_id: str, url: str, *_args: object) -> ProviderFetchResult:
+            return ProviderFetchResult(
+                summary=NormalizedSummary(
+                    provider=ProviderType.TWOGIS,
+                    external_place_id=place_id,
+                    canonical_url=url,
+                    rating=Decimal("4.8"),
+                    ratings_count=100,
+                    reviews_count=120,
+                    parsed_address="Новосибирск, улица Никитина, 62",
+                    latitude=55.012088,
+                    longitude=82.96052,
+                    rating_breakdown={"1": 2, "2": 3, "3": 5, "4": 20, "5": 70},
+                    metadata=SourceMetadata(
+                        external_org_id="org-999",
+                        org_name=org_name,
+                        branch_count=2,
+                        average_check_rub=850,
+                        average_check_text="Средний чек 850 ₽",
+                        rubrics=["Суши-бары"],
+                        facts=[ReviewFact(name="роллы")],
+                        emojis={"fire": 3},
+                    ),
+                ),
+                reviews=[],
+            )
+
+        fixtures_dir = Path(__file__).parent / "fixtures"
+        byid_data = json.loads(
+            (fixtures_dir / "twogis_catalog_byid_sample.json").read_text("utf-8")
+        )
+        byid_data["result"]["items"][0]["id"] = id_main
+        branches_data = json.loads(
+            (fixtures_dir / "twogis_catalog_branches_sample.json").read_text("utf-8")
+        )
+        branches_data["result"]["items"] = [
+            {**branches_data["result"]["items"][0], "id": id_main},
+            {**branches_data["result"]["items"][1], "id": id_second},
+        ]
+
+        def cat_handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "items/byid" in url:
+                return httpx.Response(200, json=byid_data)
+            if "3.0/items" in url:
+                return httpx.Response(200, json=branches_data)
+            return httpx.Response(404)
+
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(cat_handler)) as client:
+                twogis_provider = TwoGisProvider(catalog_api_key="cat-key", client=client)
+                # Use fake fetch for sync_location while keeping real discover_branches
+                service = SyncService(
+                    session_factory,
+                    providers={ProviderType.TWOGIS: _FakeProvider(ProviderType.TWOGIS, rich_2gis)},
+                )
+                location, _ = await service.add_location_with_urls(
+                    org_name=org_name,
+                    location_name="Главный филиал",
+                    urls=[f"https://2gis.ru/novosibirsk/firm/{id_main}"],
+                )
+                await service.sync_location(location.id)
+
+                async with session_factory() as session:
+                    refreshed = await get_location_with_sources(session, location.id)
+                    assert refreshed is not None
+                    assert refreshed.address == "Новосибирск, улица Никитина, 62"
+                    src = refreshed.sources[0]
+                    assert src.rating_breakdown == {"1": 2, "2": 3, "3": 5, "4": 20, "5": 70}
+                    assert src.source_metadata["average_check_rub"] == 850
+                    assert src.source_metadata["facts"][0]["name"] == "роллы"
+
+                exported = await service.export_location_payload(location.id)
+                assert exported["sources"][0]["rating_breakdown"]["5"] == 70
+                assert exported["sources"][0]["source_metadata"]["average_check_rub"] == 850
+
+                discovery_service = SyncService(
+                    session_factory,
+                    providers={ProviderType.TWOGIS: twogis_provider},
+                )
+                resolved_org, candidates, created_1 = await discovery_service.discover_branches(
+                    str(location.id),
+                    add_missing=True,
+                )
+                assert resolved_org == org_name
+                assert len(candidates) == 2
+                assert len(created_1) == 1
+
+                _, _, created_2 = await discovery_service.discover_branches(
+                    str(location.id),
+                    add_missing=True,
+                )
+                assert created_2 == []
         finally:
             await _cleanup_org(session_factory, org_name)

@@ -16,6 +16,13 @@ from reviews_agg.providers import (
     RateLimitError,
     TwoGisProvider,
 )
+from reviews_agg.providers.twogis import (
+    _extract_average_check,
+    _parse_catalog_item,
+    _parse_emojis,
+    _parse_facts,
+    _parse_rating_breakdown,
+)
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 SAMPLE_CANONICAL_URL = (
@@ -433,3 +440,141 @@ class TestTwoGisErrorHandling:
                 await provider.fetch("123", "https://2gis.ru/firm/123")
 
         assert exc_info.value.code == "PARSE_ERROR"
+
+
+class TestTwoGisExtendedMetadataAndBranches:
+    """Offline tests for rating_breakdown, facts, emojis, catalog metadata, and branches."""
+
+    def test_pure_parsers_on_fixtures(self) -> None:
+        ratings_payload = _load_fixture("twogis_ratings_sample.json")
+        breakdown, total = _parse_rating_breakdown(ratings_payload)
+        assert breakdown == {"1": 1, "2": 0, "3": 1, "4": 4, "5": 23}
+        assert total == 29
+
+        facts_payload = _load_fixture("twogis_facts_sample.json")
+        facts = _parse_facts(facts_payload)
+        assert len(facts) == 9
+        assert facts[0].name == "роллы"
+
+        emojis_payload = _load_fixture("twogis_emojis_sample.json")
+        emoji_counts = _parse_emojis(reviews_raw=emojis_payload["reviews"])
+        assert emoji_counts == {"green_heart": 1, "fire": 3}
+
+        catalog_payload = _load_fixture("twogis_catalog_byid_sample.json")
+        item = catalog_payload["result"]["items"][0]
+        address, lat, lon, meta = _parse_catalog_item(item)
+        assert address == "Новосибирск, улица Никитина, 62"
+        assert lat == pytest.approx(55.012088)
+        assert lon == pytest.approx(82.96052)
+        assert meta.external_org_id == "70000001034693054"
+        assert meta.org_name == "Суши Восток"
+        assert meta.branch_count == 3
+        assert meta.average_check_rub == 850
+        assert meta.average_check_text == "Средний чек 850 ₽"
+        assert meta.rubrics == ["Доставка еды", "Суши-бары"]
+        assert meta.schedule_summary == "Ежедневно 10:00–23:00"
+        assert meta.attributes == ["Доставка", "Оплата картой", "Wi-Fi"]
+
+        assert _extract_average_check("Средний чек 500–1000 ₽") == (750, "Средний чек 500–1000 ₽")
+
+    async def test_fetch_collects_full_metadata_and_tolerates_auxiliary_failures(self) -> None:
+        reviews_payload = _load_fixture("twogis_reviews_sample.json")
+        ratings_payload = _load_fixture("twogis_ratings_sample.json")
+        summary_payload = _load_fixture("twogis_summary_sample.json")
+        facts_payload = _load_fixture("twogis_facts_sample.json")
+        catalog_payload = _load_fixture("twogis_catalog_byid_sample.json")
+
+        # Inject emojis into the first review to test live aggregation inside fetch()
+        reviews_payload["reviews"][0]["emojis"] = [
+            {"id": "green_heart", "count": 2},
+            {"id": "fire", "count": 1},
+        ]
+
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "/3.0/branches/" in url and "/reviews" in url:
+                return httpx.Response(200, json=reviews_payload)
+            if "/2.0/objects/" in url and "/ratings" in url:
+                return httpx.Response(200, json=ratings_payload)
+            if "/2.0/objects/" in url and "/summary" in url:
+                return httpx.Response(200, json=summary_payload)
+            if "/2.0/objects/branch/" in url and "/facts" in url:
+                return httpx.Response(200, json=facts_payload)
+            if "catalog.api.2gis.com/3.0/items/byid" in url:
+                return httpx.Response(200, json=catalog_payload)
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(ok_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(
+                catalog_api_key="cat-key",
+                client=client,
+                page_delay_sec=0.0,
+            )
+            result = await provider.fetch(SAMPLE_BRANCH_ID, SAMPLE_CANONICAL_URL)
+
+        s = result.summary
+        assert s.rating_breakdown == {"1": 1, "2": 0, "3": 1, "4": 4, "5": 23}
+        assert s.parsed_address == "Новосибирск, улица Никитина, 62"
+        assert s.metadata.average_check_rub == 850
+        assert s.metadata.external_org_id == "70000001034693054"
+        assert s.metadata.branch_count == 3
+        assert s.metadata.ai_summary is not None and "доставки суши" in s.metadata.ai_summary
+        assert len(s.metadata.facts) == 9
+        assert s.metadata.emojis == {"green_heart": 3, "fire": 1}
+
+        # Now verify best-effort resilience when facts/summary/catalog fail with 500/403
+        def partial_fail_handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "/3.0/branches/" in url and "/reviews" in url:
+                return httpx.Response(200, json=reviews_payload)
+            if "/2.0/objects/" in url and "/ratings" in url:
+                return httpx.Response(200, json=ratings_payload)
+            if "/facts" in url:
+                return httpx.Response(500)
+            if "/summary" in url:
+                return httpx.Response(500)
+            if "catalog.api.2gis.com" in url:
+                return httpx.Response(403)
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(partial_fail_handler)) as client:
+            provider = TwoGisProvider(
+                catalog_api_key="cat-key",
+                client=client,
+                page_delay_sec=0.0,
+            )
+            resilient = await provider.fetch(SAMPLE_BRANCH_ID, SAMPLE_CANONICAL_URL)
+
+        assert len(resilient.reviews) == 12
+        assert resilient.summary.rating == Decimal("4.7")
+        assert resilient.summary.metadata.facts == []
+        assert resilient.summary.metadata.ai_summary is None
+        assert resilient.summary.latitude == pytest.approx(55.010652)
+
+    async def test_discover_branches_returns_all_org_branches(self) -> None:
+        byid_payload = _load_fixture("twogis_catalog_byid_sample.json")
+        branches_payload = _load_fixture("twogis_catalog_branches_sample.json")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "items/byid" in url:
+                return httpx.Response(200, json=byid_payload)
+            if "3.0/items" in url and "org_id=70000001034693054" in url:
+                return httpx.Response(200, json=branches_payload)
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider = TwoGisProvider(catalog_api_key="cat-key", client=client)
+            candidates = await provider.discover_branches("70000001034693055")
+
+        assert len(candidates) == 3
+        assert [c.external_place_id for c in candidates] == [
+            "70000001034693055",
+            "70000001055555501",
+            "70000001055555502",
+        ]
+        assert candidates[1].external_org_id == "70000001034693054"
+        assert candidates[1].canonical_url == "https://2gis.ru/firm/70000001055555501/82.9122,55.0521"
+        assert candidates[1].rating == Decimal("4.7")
+        assert candidates[1].reviews_count == 512

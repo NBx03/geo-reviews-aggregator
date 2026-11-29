@@ -1,0 +1,26 @@
+{
+  "reviews": [
+    {
+      "id": "demo-emoji-1",
+      "emojis": [
+        {
+          "id": "green_heart",
+          "count": 1
+        },
+        {
+          "id": "fire",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "demo-emoji-2",
+      "emojis": [
+        {
+          "id": "fire",
+          "count": 1
+        }
+      ]
+    }
+  ]
+}

@@ -10,6 +10,7 @@ from uuid import UUID
 
 import httpx
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from reviews_agg.config import settings
@@ -17,7 +18,9 @@ from reviews_agg.db.models import Location, LocationSource, ProviderType, SyncMo
 from reviews_agg.providers import (
     BaseReviewProvider,
     GoogleMapsProvider,
+    InvalidUrlError,
     ProviderError,
+    ResolvedLocationUrl,
     TwoGisProvider,
     YandexMapsProvider,
     resolve_url,
@@ -35,6 +38,7 @@ from reviews_agg.repositories import (
     upsert_location_source,
 )
 from reviews_agg.schemas.domain import (
+    BranchCandidate,
     GeoWarning,
     LocationSyncReport,
     SourceSyncReport,
@@ -72,6 +76,8 @@ class _ExportSource(BaseModel):
     rating: Decimal | None
     ratings_count: int | None
     reviews_count: int | None
+    rating_breakdown: dict[str, int]
+    source_metadata: dict[str, Any]
     last_sync_status: SyncStatus | None
     last_synced_at: datetime | None
     last_error: str | None
@@ -228,6 +234,11 @@ class SyncService:
                     if src.latitude is not None and src.longitude is not None
                 }
                 warnings = check_geo_mismatch(coords_by_provider, self.geo_threshold_meters)
+                if not refreshed.address:
+                    for src in sorted(all_sources, key=lambda s: s.provider.value):
+                        if src.parsed_address:
+                            refreshed.address = src.parsed_address
+                            break
                 await update_location_aggregates(
                     session,
                     location_id,
@@ -330,6 +341,8 @@ class SyncService:
                         db_source.rating = summary.rating
                         db_source.ratings_count = summary.ratings_count
                         db_source.reviews_count = resolved_reviews_count
+                        db_source.rating_breakdown = dict(summary.rating_breakdown)
+                        db_source.source_metadata = summary.metadata.model_dump(mode="json")
                         if summary.canonical_url is not None:
                             db_source.canonical_url = summary.canonical_url
                         if summary.parsed_address is not None:
@@ -467,6 +480,8 @@ class SyncService:
                     rating=src.rating,
                     ratings_count=src.ratings_count,
                     reviews_count=src.reviews_count,
+                    rating_breakdown=dict(src.rating_breakdown),
+                    source_metadata=dict(src.source_metadata),
                     last_sync_status=src.last_sync_status,
                     last_synced_at=src.last_synced_at,
                     last_error=src.last_error,
@@ -501,3 +516,105 @@ class SyncService:
             ),
         )
         return payload.model_dump(mode="json")
+
+    async def discover_branches(
+        self,
+        url_or_location_id: str,
+        *,
+        add_missing: bool = False,
+        limit: int = 50,
+    ) -> tuple[str | None, list[BranchCandidate], list[Location]]:
+        """Discover sibling 2GIS branches and optionally persist missing ones."""
+        org_name: str | None = None
+        existing_org_id: UUID | None = None
+        external_place_id: str | None = None
+
+        try:
+            location_uuid = UUID(url_or_location_id)
+        except ValueError:
+            location_uuid = None
+
+        if location_uuid is not None:
+            async with self.session_factory() as session:
+                location = await get_location_with_sources(session, location_uuid)
+                if location is None:
+                    raise ValueError(f"Location {location_uuid} was not found.")
+                twogis_source = next(
+                    (s for s in location.sources if s.provider == ProviderType.TWOGIS),
+                    None,
+                )
+                if twogis_source is None or not twogis_source.external_place_id:
+                    raise ValueError(
+                        f"Location {location_uuid} does not have a 2GIS source."
+                    )
+                external_place_id = twogis_source.external_place_id
+                org_name = location.organization.name
+                existing_org_id = location.organization_id
+        else:
+            resolved = await resolve_url(url_or_location_id)
+            if resolved.provider != ProviderType.TWOGIS:
+                raise InvalidUrlError(
+                    "Branch discovery currently supports only 2GIS URLs."
+                )
+            external_place_id = resolved.external_place_id
+
+        provider_impl = self.providers.get(ProviderType.TWOGIS)
+        if not isinstance(provider_impl, TwoGisProvider):
+            raise ValueError("2GIS provider is not configured for branch discovery.")
+
+        candidates = await provider_impl.discover_branches(external_place_id, limit=limit)
+        if org_name is None and candidates:
+            org_name = candidates[0].name.split(",", 1)[0].strip() or None
+
+        created_locations: list[Location] = []
+        if add_missing and candidates:
+            candidate_ids = [c.external_place_id for c in candidates]
+            async with self.session_factory() as session:
+                async with session.begin():
+                    if existing_org_id is None:
+                        fallback_org = org_name or (
+                            f"2GIS Org {candidates[0].external_org_id or external_place_id}"
+                        )
+                        org = await get_or_create_organization(session, fallback_org)
+                        target_org_id = org.id
+                        org_name = org.name
+                    else:
+                        target_org_id = existing_org_id
+
+                    existing_stmt = select(LocationSource.external_place_id).where(
+                        LocationSource.provider == ProviderType.TWOGIS,
+                        LocationSource.external_place_id.in_(candidate_ids),
+                    )
+                    existing_ids = set((await session.execute(existing_stmt)).scalars().all())
+
+                    for candidate in candidates:
+                        if candidate.external_place_id in existing_ids:
+                            continue
+                        loc = await create_location(
+                            session,
+                            target_org_id,
+                            candidate.name,
+                            address=candidate.address,
+                        )
+                        src = await upsert_location_source(
+                            session,
+                            loc.id,
+                            ResolvedLocationUrl(
+                                provider=ProviderType.TWOGIS,
+                                raw_url=candidate.canonical_url,
+                                canonical_url=candidate.canonical_url,
+                                external_place_id=candidate.external_place_id,
+                                latitude=candidate.latitude,
+                                longitude=candidate.longitude,
+                            ),
+                        )
+                        if candidate.address is not None:
+                            src.parsed_address = candidate.address
+                        if candidate.rating is not None:
+                            src.rating = candidate.rating
+                        if candidate.reviews_count is not None:
+                            src.reviews_count = candidate.reviews_count
+                        existing_ids.add(candidate.external_place_id)
+                        created_locations.append(loc)
+
+        return org_name, candidates, created_locations

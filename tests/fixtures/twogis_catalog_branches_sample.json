@@ -1,0 +1,68 @@
+{
+  "meta": {
+    "api_version": "3.0.22125",
+    "code": 200
+  },
+  "result": {
+    "total": 3,
+    "items": [
+      {
+        "id": "70000001034693055",
+        "name": "Суши Восток, служба доставки",
+        "address_name": "улица Никитина, 62",
+        "full_address_name": "Новосибирск, улица Никитина, 62",
+        "point": {
+          "lat": 55.012088,
+          "lon": 82.96052
+        },
+        "org": {
+          "id": "70000001034693054",
+          "name": "Суши Восток",
+          "branch_count": 3
+        },
+        "reviews": {
+          "general_rating": 4.8,
+          "general_review_count": 1448
+        }
+      },
+      {
+        "id": "70000001055555501",
+        "name": "Суши Восток, филиал на Красном проспекте",
+        "address_name": "Красный проспект, 101",
+        "full_address_name": "Новосибирск, Красный проспект, 101",
+        "point": {
+          "lat": 55.0521,
+          "lon": 82.9122
+        },
+        "org": {
+          "id": "70000001034693054",
+          "name": "Суши Восток",
+          "branch_count": 3
+        },
+        "reviews": {
+          "general_rating": 4.7,
+          "general_review_count": 512
+        }
+      },
+      {
+        "id": "70000001055555502",
+        "name": "Суши Восток, филиал на Ленина",
+        "address_name": "улица Ленина, 12",
+        "full_address_name": "Новосибирск, улица Ленина, 12",
+        "point": {
+          "lat": 55.0298,
+          "lon": 82.9101
+        },
+        "org": {
+          "id": "70000001034693054",
+          "name": "Суши Восток",
+          "branch_count": 3
+        },
+        "reviews": {
+          "general_rating": 4.9,
+          "general_review_count": 320
+        }
+      }
+    ]
+  }
+}

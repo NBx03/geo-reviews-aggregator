@@ -1,0 +1,61 @@
+{
+  "facts": [
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "роллы"
+    },
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "рыба"
+    },
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "доставка"
+    },
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "сервис"
+    },
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "креветки"
+    },
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "еда"
+    },
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "рис"
+    },
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "персонал"
+    },
+    {
+      "additional_data": {
+        "is_pinned": false
+      },
+      "value": "каши"
+    }
+  ],
+  "meta": {
+    "code": 200
+  }
+}

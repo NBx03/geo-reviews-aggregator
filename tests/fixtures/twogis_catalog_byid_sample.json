@@ -1,0 +1,130 @@
+{
+  "meta": {
+    "api_version": "3.0.22125",
+    "code": 200
+  },
+  "result": {
+    "total": 1,
+    "items": [
+      {
+        "id": "70000001034693055",
+        "name": "Суши Восток, служба доставки",
+        "address_name": "улица Никитина, 62",
+        "full_address_name": "Новосибирск, улица Никитина, 62",
+        "point": {
+          "lat": 55.012088,
+          "lon": 82.96052
+        },
+        "org": {
+          "id": "70000001034693054",
+          "name": "Суши Восток",
+          "branch_count": 3
+        },
+        "rubrics": [
+          {
+            "id": "164",
+            "name": "Доставка еды"
+          },
+          {
+            "id": "165",
+            "name": "Суши-бары"
+          }
+        ],
+        "schedule": {
+          "Mon": {
+            "working_hours": [
+              {
+                "from": "10:00",
+                "to": "23:00"
+              }
+            ]
+          },
+          "Tue": {
+            "working_hours": [
+              {
+                "from": "10:00",
+                "to": "23:00"
+              }
+            ]
+          },
+          "Wed": {
+            "working_hours": [
+              {
+                "from": "10:00",
+                "to": "23:00"
+              }
+            ]
+          },
+          "Thu": {
+            "working_hours": [
+              {
+                "from": "10:00",
+                "to": "23:00"
+              }
+            ]
+          },
+          "Fri": {
+            "working_hours": [
+              {
+                "from": "10:00",
+                "to": "23:00"
+              }
+            ]
+          },
+          "Sat": {
+            "working_hours": [
+              {
+                "from": "10:00",
+                "to": "23:00"
+              }
+            ]
+          },
+          "Sun": {
+            "working_hours": [
+              {
+                "from": "10:00",
+                "to": "23:00"
+              }
+            ]
+          }
+        },
+        "attribute_groups": [
+          {
+            "name": "Средний чек",
+            "attributes": [
+              {
+                "id": "1",
+                "name": "Средний чек 850 ₽",
+                "tag": "food_service_avg_price"
+              }
+            ]
+          },
+          {
+            "name": "Дополнительно",
+            "attributes": [
+              {
+                "id": "2",
+                "name": "Доставка",
+                "tag": "food_service_delivery"
+              },
+              {
+                "id": "3",
+                "name": "Оплата картой",
+                "tag": "payment_card"
+              },
+              {
+                "id": "4",
+                "name": "Wi-Fi",
+                "tag": "wifi"
+              }
+            ]
+          }
+        ],
+        "reviews": {
+          "general_rating": 4.8,
+          "general_review_count": 1448
+        }
+      }
+    ]
+  }
+}

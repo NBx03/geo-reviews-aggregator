@@ -59,6 +59,54 @@ class NormalizedReview(BaseModel):
     raw_payload: dict[str, Any] = Field(default_factory=dict)
 
 
+class ReviewFact(BaseModel):
+    """Topic or aspect highlighted in user reviews."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    positive_count: int = 0
+    negative_count: int = 0
+    total_count: int = 0
+    sentiment: str | None = None
+
+
+class SourceMetadata(BaseModel):
+    """Structured extended metadata extracted for a location source."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    external_org_id: str | None = None
+    org_name: str | None = None
+    branch_count: int | None = None
+    average_check_rub: int | None = None
+    average_check_text: str | None = None
+    rubrics: list[str] = Field(default_factory=list)
+    schedule_summary: str | None = None
+    attributes: list[str] = Field(default_factory=list)
+    ai_summary: str | None = None
+    facts: list[ReviewFact] = Field(default_factory=list)
+    emojis: dict[str, int] = Field(default_factory=dict)
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class BranchCandidate(BaseModel):
+    """Discovered sibling branch belonging to the same organization on a map platform."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    provider: ProviderType
+    external_place_id: str
+    external_org_id: str | None = None
+    name: str
+    address: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    rating: Decimal | None = None
+    reviews_count: int | None = None
+    canonical_url: str
+
+
 class NormalizedSummary(BaseModel):
     """Platform-agnostic card summary for a location source."""
 
@@ -73,6 +121,8 @@ class NormalizedSummary(BaseModel):
     parsed_address: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+    rating_breakdown: dict[str, int] = Field(default_factory=dict)
+    metadata: SourceMetadata = Field(default_factory=SourceMetadata)
 
 
 class ProviderFetchResult(BaseModel):
