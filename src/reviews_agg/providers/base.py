@@ -1,12 +1,13 @@
 """Base provider contract, URL resolution DTO, and provider error hierarchy."""
 
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from datetime import datetime
 
 from pydantic import BaseModel
 
 from reviews_agg.db.models import ProviderType
-from reviews_agg.schemas.domain import ProviderFetchResult
+from reviews_agg.schemas.domain import NormalizedReview, NormalizedSummary, ProviderFetchResult
 
 
 class ProviderError(Exception):
@@ -67,10 +68,22 @@ class ResolvedLocationUrl(BaseModel):
     longitude: float | None = None
 
 
+class ReviewPage(BaseModel):
+    """Single page of normalized reviews emitted by a streaming provider."""
+
+    reviews: list[NormalizedReview]
+    offset: int
+    next_offset: int
+    has_more: bool
+    summary: NormalizedSummary | None = None
+    reached_since_cutoff: bool = False
+
+
 class BaseReviewProvider(ABC):
     """Abstract contract implemented by every map platform provider."""
 
     provider: ProviderType
+    supports_streaming: bool = False
 
     @abstractmethod
     async def fetch(
@@ -82,3 +95,17 @@ class BaseReviewProvider(ABC):
         max_reviews: int | None = None,
     ) -> ProviderFetchResult:
         """Fetch location summary and reviews from the provider."""
+
+    def iter_pages(
+        self,
+        external_place_id: str,
+        canonical_url: str,
+        *,
+        start_offset: int = 0,
+        since_dt: datetime | None = None,
+        max_reviews: int | None = None,
+    ) -> AsyncIterator[ReviewPage]:
+        """Yield review pages sequentially for resumable synchronization."""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support streaming pagination."
+        )

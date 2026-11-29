@@ -29,11 +29,13 @@ from reviews_agg.repositories import (
     bulk_upsert_reviews,
     count_text_reviews,
     create_location,
+    create_source_snapshot,
     create_sync_run,
     get_latest_review_timestamp,
     get_location_with_sources,
     get_or_create_organization,
     list_reviews,
+    mark_missing_reviews_deleted,
     update_location_aggregates,
     upsert_location_source,
 )
@@ -41,6 +43,7 @@ from reviews_agg.schemas.domain import (
     BranchCandidate,
     GeoWarning,
     LocationSyncReport,
+    NormalizedSummary,
     SourceSyncReport,
 )
 from reviews_agg.services.geo import check_geo_mismatch
@@ -182,6 +185,7 @@ class SyncService:
         providers: Sequence[ProviderType] | None = None,
         mode: SyncMode = SyncMode.DELTA,
         max_reviews: int | None = None,
+        time_budget_sec: float | None = None,
     ) -> LocationSyncReport:
         """Synchronize all selected sources for a location and recompute aggregates."""
         async with self.session_factory() as session:
@@ -203,6 +207,7 @@ class SyncService:
                         source,
                         mode=mode,
                         max_reviews=max_reviews,
+                        time_budget_sec=time_budget_sec,
                     )
                     for source in selected_sources
                 ),
@@ -271,6 +276,7 @@ class SyncService:
         *,
         mode: SyncMode,
         max_reviews: int | None,
+        time_budget_sec: float | None,
     ) -> SourceSyncReport:
         lock = self._source_locks.setdefault(source.id, asyncio.Lock())
         if lock.locked():
@@ -289,11 +295,13 @@ class SyncService:
             if provider_impl is None:
                 duration_ms = int((time.perf_counter() - t0) * 1000)
                 error_message = f"No provider registered for {source.provider.value}."
-                await self._record_source_failure(
+                await self._record_source_outcome(
                     source_id=source.id,
                     mode=mode,
+                    status=SyncStatus.FAILED,
                     error_code="PROVIDER_NOT_FOUND",
                     error_message=error_message,
+                    stop_reason="error",
                     duration_ms=duration_ms,
                     started_at=started_at,
                 )
@@ -301,135 +309,460 @@ class SyncService:
                     provider=source.provider,
                     status=SyncStatus.FAILED,
                     duration_ms=duration_ms,
+                    stop_reason="error",
                     error_code="PROVIDER_NOT_FOUND",
                     error_message=error_message,
                 )
 
-            try:
-                since_dt: datetime | None = None
-                if mode == SyncMode.DELTA:
-                    async with self.session_factory() as read_session:
-                        latest_ts = await get_latest_review_timestamp(read_session, source.id)
-                    if latest_ts is not None:
-                        since_dt = latest_ts - timedelta(days=self.delta_lookback_days)
-
-                fetch_result = await provider_impl.fetch(
-                    source.external_place_id or "",
-                    source.canonical_url or source.raw_url,
-                    since_dt=since_dt,
+            if provider_impl.supports_streaming:
+                return await self._sync_streaming_source(
+                    source,
+                    provider_impl,
+                    mode=mode,
                     max_reviews=max_reviews,
+                    time_budget_sec=time_budget_sec,
+                    started_at=started_at,
+                    t0=t0,
                 )
+            return await self._sync_batch_source(
+                source,
+                provider_impl,
+                mode=mode,
+                max_reviews=max_reviews,
+                started_at=started_at,
+                t0=t0,
+            )
 
+    def _apply_summary_to_source(
+        self,
+        db_source: LocationSource,
+        summary: NormalizedSummary,
+    ) -> None:
+        db_source.rating = summary.rating
+        db_source.ratings_count = summary.ratings_count
+        if summary.reviews_count is not None:
+            db_source.reviews_count = summary.reviews_count
+        db_source.rating_breakdown = dict(summary.rating_breakdown)
+        db_source.source_metadata = summary.metadata.model_dump(mode="json")
+        if summary.canonical_url is not None:
+            db_source.canonical_url = summary.canonical_url
+        if summary.parsed_address is not None:
+            db_source.parsed_address = summary.parsed_address
+        if summary.latitude is not None:
+            db_source.latitude = summary.latitude
+        if summary.longitude is not None:
+            db_source.longitude = summary.longitude
+
+    async def _sync_streaming_source(
+        self,
+        source: LocationSource,
+        provider_impl: BaseReviewProvider,
+        *,
+        mode: SyncMode,
+        max_reviews: int | None,
+        time_budget_sec: float | None,
+        started_at: datetime,
+        t0: float,
+    ) -> SourceSyncReport:
+        if mode == SyncMode.FULL:
+            start_offset = 0
+            effective_since_dt: datetime | None = None
+            is_backfill_run = True
+        elif source.backfill_completed:
+            start_offset = 0
+            is_backfill_run = False
+            async with self.session_factory() as read_session:
+                latest_ts = await get_latest_review_timestamp(read_session, source.id)
+            effective_since_dt = (
+                latest_ts - timedelta(days=self.delta_lookback_days)
+                if latest_ts is not None
+                else None
+            )
+        else:
+            start_offset = source.backfill_offset
+            effective_since_dt = None
+            is_backfill_run = True
+
+        total_fetched = 0
+        total_inserted = 0
+        total_updated = 0
+        pages_processed = 0
+        seen_external_ids: set[str] = set()
+        latest_summary: NormalizedSummary | None = None
+        last_has_more = False
+        last_next_offset = start_offset
+        reached_since_cutoff = False
+        timed_out_budget = False
+
+        try:
+            async for page in provider_impl.iter_pages(
+                source.external_place_id or "",
+                source.canonical_url or source.raw_url,
+                start_offset=start_offset,
+                since_dt=effective_since_dt,
+                max_reviews=max_reviews,
+            ):
                 async with self.session_factory() as session:
                     async with session.begin():
                         inserted, updated = await bulk_upsert_reviews(
                             session,
                             source.id,
-                            fetch_result.reviews,
+                            page.reviews,
                         )
-                        summary = fetch_result.summary
-                        resolved_reviews_count = (
-                            summary.reviews_count
-                            if summary.reviews_count is not None
-                            else await count_text_reviews(session, source.id)
-                        )
-
                         db_source = await session.get(LocationSource, source.id)
                         if db_source is None:
                             raise ValueError(f"LocationSource {source.id} was not found.")
 
-                        db_source.rating = summary.rating
-                        db_source.ratings_count = summary.ratings_count
-                        db_source.reviews_count = resolved_reviews_count
-                        db_source.rating_breakdown = dict(summary.rating_breakdown)
-                        db_source.source_metadata = summary.metadata.model_dump(mode="json")
-                        if summary.canonical_url is not None:
-                            db_source.canonical_url = summary.canonical_url
-                        if summary.parsed_address is not None:
-                            db_source.parsed_address = summary.parsed_address
-                        if summary.latitude is not None:
-                            db_source.latitude = summary.latitude
-                        if summary.longitude is not None:
-                            db_source.longitude = summary.longitude
-                        db_source.last_sync_status = SyncStatus.SUCCESS
-                        db_source.last_synced_at = datetime.now(UTC)
-                        db_source.last_error = None
+                        if page.summary is not None:
+                            latest_summary = page.summary
+                            self._apply_summary_to_source(db_source, page.summary)
 
-                        duration_ms = int((time.perf_counter() - t0) * 1000)
-                        finished_at = datetime.now(UTC)
-                        await create_sync_run(
+                        if is_backfill_run and page.has_more:
+                            db_source.backfill_offset = page.next_offset
+                            db_source.backfill_completed = False
+
+                total_fetched += len(page.reviews)
+                total_inserted += inserted
+                total_updated += updated
+                pages_processed += 1
+                seen_external_ids.update(rev.external_review_id for rev in page.reviews)
+                last_has_more = page.has_more
+                last_next_offset = page.next_offset
+                reached_since_cutoff = reached_since_cutoff or page.reached_since_cutoff
+
+                if (
+                    time_budget_sec is not None
+                    and (time.perf_counter() - t0) >= time_budget_sec
+                    and page.has_more
+                ):
+                    timed_out_budget = True
+                    break
+
+            if timed_out_budget:
+                status = SyncStatus.PARTIAL
+                stop_reason = "time_budget_exceeded"
+                final_backfill_completed = False
+                final_backfill_offset = last_next_offset
+            elif reached_since_cutoff:
+                status = SyncStatus.SUCCESS
+                stop_reason = "delta_cutoff"
+                final_backfill_completed = source.backfill_completed
+                final_backfill_offset = source.backfill_offset
+            elif max_reviews is not None and last_has_more:
+                status = SyncStatus.SUCCESS
+                stop_reason = "max_reviews"
+                if is_backfill_run:
+                    final_backfill_completed = False
+                    final_backfill_offset = last_next_offset
+                else:
+                    final_backfill_completed = source.backfill_completed
+                    final_backfill_offset = source.backfill_offset
+            else:
+                status = SyncStatus.SUCCESS
+                stop_reason = "completed"
+                final_backfill_completed = True
+                final_backfill_offset = 0
+
+            deleted_count = 0
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+
+            async with self.session_factory() as session:
+                async with session.begin():
+                    db_source = await session.get(LocationSource, source.id)
+                    if db_source is None:
+                        raise ValueError(f"LocationSource {source.id} was not found.")
+
+                    if mode == SyncMode.FULL and stop_reason == "completed":
+                        deleted_count = await mark_missing_reviews_deleted(
                             session,
-                            location_source_id=source.id,
-                            mode=mode,
-                            status=SyncStatus.SUCCESS,
-                            fetched_count=len(fetch_result.reviews),
-                            inserted_count=inserted,
-                            updated_count=updated,
-                            duration_ms=duration_ms,
-                            started_at=started_at,
-                            finished_at=finished_at,
+                            source.id,
+                            seen_external_ids,
                         )
 
-                return SourceSyncReport(
-                    provider=source.provider,
-                    status=SyncStatus.SUCCESS,
-                    rating=summary.rating,
-                    ratings_count=summary.ratings_count,
-                    reviews_count=resolved_reviews_count,
-                    fetched=len(fetch_result.reviews),
-                    inserted=inserted,
-                    updated=updated,
-                    duration_ms=duration_ms,
-                )
+                    if db_source.reviews_count is None or (
+                        latest_summary is not None and latest_summary.reviews_count is None
+                    ):
+                        db_source.reviews_count = await count_text_reviews(session, source.id)
 
-            except Exception as exc:
-                duration_ms = int((time.perf_counter() - t0) * 1000)
-                error_code = exc.code if isinstance(exc, ProviderError) else "UNEXPECTED_ERROR"
-                error_message = exc.message if isinstance(exc, ProviderError) else str(exc)
-                await self._record_source_failure(
-                    source_id=source.id,
-                    mode=mode,
-                    error_code=error_code,
-                    error_message=error_message,
-                    duration_ms=duration_ms,
-                    started_at=started_at,
-                )
-                return SourceSyncReport(
-                    provider=source.provider,
-                    status=SyncStatus.FAILED,
-                    duration_ms=duration_ms,
-                    error_code=error_code,
-                    error_message=error_message,
-                )
+                    db_source.backfill_completed = final_backfill_completed
+                    db_source.backfill_offset = final_backfill_offset
+                    db_source.last_sync_status = status
+                    db_source.last_synced_at = datetime.now(UTC)
+                    db_source.last_error = None
 
-    async def _record_source_failure(
+                    sync_run = await create_sync_run(
+                        session,
+                        location_source_id=source.id,
+                        mode=mode,
+                        status=status,
+                        fetched_count=total_fetched,
+                        inserted_count=total_inserted,
+                        updated_count=total_updated,
+                        deleted_count=deleted_count,
+                        pages_processed=pages_processed,
+                        stop_reason=stop_reason,
+                        duration_ms=duration_ms,
+                        started_at=started_at,
+                        finished_at=datetime.now(UTC),
+                    )
+                    if latest_summary is not None:
+                        meta = db_source.source_metadata or {}
+                        await create_source_snapshot(
+                            session,
+                            location_source_id=source.id,
+                            sync_run_id=sync_run.id,
+                            rating=db_source.rating,
+                            ratings_count=db_source.ratings_count,
+                            reviews_count=db_source.reviews_count,
+                            rating_breakdown=db_source.rating_breakdown,
+                            average_check_rub=meta.get("average_check_rub"),
+                            facts_count=len(meta.get("facts") or []),
+                        )
+
+                    final_rating = db_source.rating
+                    final_ratings_count = db_source.ratings_count
+                    final_reviews_count = db_source.reviews_count
+
+            return SourceSyncReport(
+                provider=source.provider,
+                status=status,
+                rating=final_rating,
+                ratings_count=final_ratings_count,
+                reviews_count=final_reviews_count,
+                fetched=total_fetched,
+                inserted=total_inserted,
+                updated=total_updated,
+                deleted=deleted_count,
+                pages_processed=pages_processed,
+                backfill_completed=final_backfill_completed,
+                backfill_offset=final_backfill_offset,
+                stop_reason=stop_reason,
+                duration_ms=duration_ms,
+            )
+
+        except Exception as exc:
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+            error_code = exc.code if isinstance(exc, ProviderError) else "UNEXPECTED_ERROR"
+            error_message = exc.message if isinstance(exc, ProviderError) else str(exc)
+            err_status = SyncStatus.PARTIAL if pages_processed > 0 else SyncStatus.FAILED
+            err_offset = last_next_offset if pages_processed > 0 else source.backfill_offset
+            err_completed = False if is_backfill_run else source.backfill_completed
+
+            await self._record_source_outcome(
+                source_id=source.id,
+                mode=mode,
+                status=err_status,
+                fetched_count=total_fetched,
+                inserted_count=total_inserted,
+                updated_count=total_updated,
+                pages_processed=pages_processed,
+                stop_reason="error",
+                error_code=error_code,
+                error_message=error_message,
+                duration_ms=duration_ms,
+                started_at=started_at,
+                record_snapshot=pages_processed > 0 and latest_summary is not None,
+            )
+            return SourceSyncReport(
+                provider=source.provider,
+                status=err_status,
+                rating=latest_summary.rating if latest_summary is not None else None,
+                ratings_count=latest_summary.ratings_count if latest_summary is not None else None,
+                reviews_count=latest_summary.reviews_count if latest_summary is not None else None,
+                fetched=total_fetched,
+                inserted=total_inserted,
+                updated=total_updated,
+                deleted=0,
+                pages_processed=pages_processed,
+                backfill_completed=err_completed,
+                backfill_offset=err_offset,
+                stop_reason="error",
+                duration_ms=duration_ms,
+                error_code=error_code,
+                error_message=error_message,
+            )
+
+    async def _sync_batch_source(
+        self,
+        source: LocationSource,
+        provider_impl: BaseReviewProvider,
+        *,
+        mode: SyncMode,
+        max_reviews: int | None,
+        started_at: datetime,
+        t0: float,
+    ) -> SourceSyncReport:
+        try:
+            since_dt: datetime | None = None
+            if mode == SyncMode.DELTA:
+                async with self.session_factory() as read_session:
+                    latest_ts = await get_latest_review_timestamp(read_session, source.id)
+                if latest_ts is not None:
+                    since_dt = latest_ts - timedelta(days=self.delta_lookback_days)
+
+            fetch_result = await provider_impl.fetch(
+                source.external_place_id or "",
+                source.canonical_url or source.raw_url,
+                since_dt=since_dt,
+                max_reviews=max_reviews,
+            )
+
+            deleted_count = 0
+            async with self.session_factory() as session:
+                async with session.begin():
+                    inserted, updated = await bulk_upsert_reviews(
+                        session,
+                        source.id,
+                        fetch_result.reviews,
+                    )
+                    if mode == SyncMode.FULL:
+                        deleted_count = await mark_missing_reviews_deleted(
+                            session,
+                            source.id,
+                            {rev.external_review_id for rev in fetch_result.reviews},
+                        )
+
+                    summary = fetch_result.summary
+                    resolved_reviews_count = (
+                        summary.reviews_count
+                        if summary.reviews_count is not None
+                        else await count_text_reviews(session, source.id)
+                    )
+
+                    db_source = await session.get(LocationSource, source.id)
+                    if db_source is None:
+                        raise ValueError(f"LocationSource {source.id} was not found.")
+
+                    self._apply_summary_to_source(db_source, summary)
+                    db_source.reviews_count = resolved_reviews_count
+                    db_source.backfill_completed = True
+                    db_source.backfill_offset = 0
+                    db_source.last_sync_status = SyncStatus.SUCCESS
+                    db_source.last_synced_at = datetime.now(UTC)
+                    db_source.last_error = None
+
+                    duration_ms = int((time.perf_counter() - t0) * 1000)
+                    sync_run = await create_sync_run(
+                        session,
+                        location_source_id=source.id,
+                        mode=mode,
+                        status=SyncStatus.SUCCESS,
+                        fetched_count=len(fetch_result.reviews),
+                        inserted_count=inserted,
+                        updated_count=updated,
+                        deleted_count=deleted_count,
+                        pages_processed=1,
+                        stop_reason="completed",
+                        duration_ms=duration_ms,
+                        started_at=started_at,
+                        finished_at=datetime.now(UTC),
+                    )
+                    meta = db_source.source_metadata or {}
+                    await create_source_snapshot(
+                        session,
+                        location_source_id=source.id,
+                        sync_run_id=sync_run.id,
+                        rating=db_source.rating,
+                        ratings_count=db_source.ratings_count,
+                        reviews_count=db_source.reviews_count,
+                        rating_breakdown=db_source.rating_breakdown,
+                        average_check_rub=meta.get("average_check_rub"),
+                        facts_count=len(meta.get("facts") or []),
+                    )
+
+            return SourceSyncReport(
+                provider=source.provider,
+                status=SyncStatus.SUCCESS,
+                rating=summary.rating,
+                ratings_count=summary.ratings_count,
+                reviews_count=resolved_reviews_count,
+                fetched=len(fetch_result.reviews),
+                inserted=inserted,
+                updated=updated,
+                deleted=deleted_count,
+                pages_processed=1,
+                backfill_completed=True,
+                backfill_offset=0,
+                stop_reason="completed",
+                duration_ms=duration_ms,
+            )
+
+        except Exception as exc:
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+            error_code = exc.code if isinstance(exc, ProviderError) else "UNEXPECTED_ERROR"
+            error_message = exc.message if isinstance(exc, ProviderError) else str(exc)
+            await self._record_source_outcome(
+                source_id=source.id,
+                mode=mode,
+                status=SyncStatus.FAILED,
+                stop_reason="error",
+                error_code=error_code,
+                error_message=error_message,
+                duration_ms=duration_ms,
+                started_at=started_at,
+            )
+            return SourceSyncReport(
+                provider=source.provider,
+                status=SyncStatus.FAILED,
+                duration_ms=duration_ms,
+                stop_reason="error",
+                error_code=error_code,
+                error_message=error_message,
+            )
+
+    async def _record_source_outcome(
         self,
         *,
         source_id: UUID,
         mode: SyncMode,
+        status: SyncStatus,
         error_code: str,
         error_message: str,
+        stop_reason: str,
         duration_ms: int,
         started_at: datetime,
+        fetched_count: int = 0,
+        inserted_count: int = 0,
+        updated_count: int = 0,
+        pages_processed: int = 0,
+        record_snapshot: bool = False,
     ) -> None:
         async with self.session_factory() as err_session:
             async with err_session.begin():
                 db_source = await err_session.get(LocationSource, source_id)
                 if db_source is not None:
-                    db_source.last_sync_status = SyncStatus.FAILED
+                    db_source.last_sync_status = status
                     db_source.last_error = error_message
 
-                await create_sync_run(
+                sync_run = await create_sync_run(
                     err_session,
                     location_source_id=source_id,
                     mode=mode,
-                    status=SyncStatus.FAILED,
+                    status=status,
+                    fetched_count=fetched_count,
+                    inserted_count=inserted_count,
+                    updated_count=updated_count,
+                    pages_processed=pages_processed,
+                    stop_reason=stop_reason,
                     error_code=error_code,
                     error_message=error_message,
                     duration_ms=duration_ms,
                     started_at=started_at,
                     finished_at=datetime.now(UTC),
                 )
+                if record_snapshot and db_source is not None:
+                    meta = db_source.source_metadata or {}
+                    await create_source_snapshot(
+                        err_session,
+                        location_source_id=source_id,
+                        sync_run_id=sync_run.id,
+                        rating=db_source.rating,
+                        ratings_count=db_source.ratings_count,
+                        reviews_count=db_source.reviews_count,
+                        rating_breakdown=db_source.rating_breakdown,
+                        average_check_rub=meta.get("average_check_rub"),
+                        facts_count=len(meta.get("facts") or []),
+                    )
 
     async def export_location_payload(
         self,

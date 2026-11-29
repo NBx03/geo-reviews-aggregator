@@ -1,15 +1,21 @@
-"""Repository helpers for querying and idempotently upserting reviews."""
+"""Repository helpers for querying, versioning, soft-deleting, and upserting reviews."""
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from reviews_agg.db.models import LocationSource, ProviderType, Review
+from reviews_agg.db.models import (
+    LocationSource,
+    ProviderType,
+    Review,
+    ReviewChangeType,
+    ReviewHistory,
+)
 from reviews_agg.schemas.domain import NormalizedReview
 
 _SIGNIFICANT_REVIEW_FIELDS = (
@@ -40,9 +46,10 @@ async def count_text_reviews(
     session: AsyncSession,
     location_source_id: UUID,
 ) -> int:
-    """Count reviews with non-empty text for a given location source."""
+    """Count active reviews with non-empty text for a given location source."""
     stmt = select(func.count(Review.id)).where(
         Review.location_source_id == location_source_id,
+        Review.is_deleted_at_source.is_(False),
         Review.text.is_not(None),
         func.btrim(Review.text) != "",
     )
@@ -54,8 +61,10 @@ async def bulk_upsert_reviews(
     location_source_id: UUID,
     reviews: Sequence[NormalizedReview],
     chunk_size: int = 500,
+    *,
+    record_history: bool = True,
 ) -> tuple[int, int]:
-    """Idempotently upsert normalized reviews and return exact (inserted, updated) counts."""
+    """Idempotently upsert normalized reviews, record change history, and return counts."""
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive.")
 
@@ -72,27 +81,84 @@ async def bulk_upsert_reviews(
 
     for start in range(0, len(unique_reviews), chunk_size):
         chunk = unique_reviews[start : start + chunk_size]
-        rows: list[dict[str, Any]] = [
-            {
-                "location_source_id": location_source_id,
-                "external_review_id": item.external_review_id,
-                "rating": item.rating,
-                "text": item.text,
-                "published_at": item.published_at,
-                "edited_at": item.edited_at,
-                "author_name": item.author_name,
-                "author_avatar_url": item.author_avatar_url,
-                "author_meta": item.author_meta.model_dump(mode="json"),
-                "photos": [photo.model_dump(mode="json") for photo in item.photos],
-                "official_reply": (
-                    item.official_reply.model_dump(mode="json")
-                    if item.official_reply is not None
-                    else None
-                ),
-                "raw_payload": item.raw_payload,
-            }
-            for item in chunk
-        ]
+        rows: list[dict[str, Any]] = []
+        reply_by_ext: dict[str, dict[str, Any] | None] = {}
+
+        for item in chunk:
+            reply_dict = (
+                item.official_reply.model_dump(mode="json")
+                if item.official_reply is not None
+                else None
+            )
+            reply_by_ext[item.external_review_id] = reply_dict
+            rows.append(
+                {
+                    "location_source_id": location_source_id,
+                    "external_review_id": item.external_review_id,
+                    "rating": item.rating,
+                    "text": item.text,
+                    "published_at": item.published_at,
+                    "edited_at": item.edited_at,
+                    "author_name": item.author_name,
+                    "author_avatar_url": item.author_avatar_url,
+                    "author_meta": item.author_meta.model_dump(mode="json"),
+                    "photos": [photo.model_dump(mode="json") for photo in item.photos],
+                    "official_reply": reply_dict,
+                    "raw_payload": item.raw_payload,
+                    "is_deleted_at_source": False,
+                    "deleted_at_source_at": None,
+                }
+            )
+
+        history_entries: list[ReviewHistory] = []
+        if record_history:
+            chunk_ext_ids = [item.external_review_id for item in chunk]
+            existing_stmt = select(Review).where(
+                Review.location_source_id == location_source_id,
+                Review.external_review_id.in_(chunk_ext_ids),
+            )
+            existing_rows = (await session.execute(existing_stmt)).scalars().all()
+            existing_by_ext = {row.external_review_id: row for row in existing_rows}
+
+            for item in chunk:
+                existing = existing_by_ext.get(item.external_review_id)
+                if existing is None:
+                    continue
+
+                new_reply = reply_by_ext[item.external_review_id]
+                changed_fields: list[str] = []
+                if existing.rating != item.rating:
+                    changed_fields.append("rating")
+                if existing.text != item.text:
+                    changed_fields.append("text")
+                if existing.official_reply != new_reply:
+                    changed_fields.append("official_reply")
+
+                was_deleted = existing.is_deleted_at_source
+                if was_deleted:
+                    changed_fields.append("is_deleted_at_source")
+
+                if changed_fields:
+                    change_type = (
+                        ReviewChangeType.RESTORED_AT_SOURCE
+                        if was_deleted
+                        else ReviewChangeType.UPDATED
+                    )
+                    history_entries.append(
+                        ReviewHistory(
+                            review_id=existing.id,
+                            location_source_id=location_source_id,
+                            external_review_id=item.external_review_id,
+                            change_type=change_type,
+                            changed_fields=changed_fields,
+                            old_rating=existing.rating,
+                            new_rating=item.rating,
+                            old_text=existing.text,
+                            new_text=item.text,
+                            old_official_reply=existing.official_reply,
+                            new_official_reply=new_reply,
+                        )
+                    )
 
         stmt = pg_insert(Review).values(rows)
         excluded = stmt.excluded
@@ -108,6 +174,8 @@ async def bulk_upsert_reviews(
             "photos": excluded.photos,
             "official_reply": excluded.official_reply,
             "raw_payload": excluded.raw_payload,
+            "is_deleted_at_source": False,
+            "deleted_at_source_at": None,
             "fetched_at": func.now(),
             "updated_at": func.now(),
         }
@@ -121,7 +189,7 @@ async def bulk_upsert_reviews(
             stmt.on_conflict_do_update(
                 index_elements=["location_source_id", "external_review_id"],
                 set_=update_values,
-                where=or_(*distinct_conditions),
+                where=or_(*distinct_conditions, Review.is_deleted_at_source.is_(True)),
             )
             .returning(text("(xmax = 0) AS is_inserted"))
         )
@@ -133,7 +201,57 @@ async def bulk_upsert_reviews(
             else:
                 updated_count += 1
 
+        if history_entries:
+            session.add_all(history_entries)
+            await session.flush()
+
     return inserted_count, updated_count
+
+
+async def mark_missing_reviews_deleted(
+    session: AsyncSession,
+    location_source_id: UUID,
+    seen_external_ids: set[str],
+) -> int:
+    """Soft-delete active reviews absent from a full sync and append history records."""
+    conditions = [
+        Review.location_source_id == location_source_id,
+        Review.is_deleted_at_source.is_(False),
+    ]
+    if seen_external_ids:
+        conditions.append(Review.external_review_id.not_in(seen_external_ids))
+
+    missing_rows = (await session.execute(select(Review).where(*conditions))).scalars().all()
+    if not missing_rows:
+        return 0
+
+    now = datetime.now(UTC)
+    missing_ids = [row.id for row in missing_rows]
+    history_entries = [
+        ReviewHistory(
+            review_id=row.id,
+            location_source_id=location_source_id,
+            external_review_id=row.external_review_id,
+            change_type=ReviewChangeType.DELETED_AT_SOURCE,
+            changed_fields=["is_deleted_at_source"],
+            old_rating=row.rating,
+            new_rating=None,
+            old_text=row.text,
+            new_text=None,
+            old_official_reply=row.official_reply,
+            new_official_reply=None,
+        )
+        for row in missing_rows
+    ]
+
+    await session.execute(
+        update(Review)
+        .where(Review.id.in_(missing_ids))
+        .values(is_deleted_at_source=True, deleted_at_source_at=now)
+    )
+    session.add_all(history_entries)
+    await session.flush()
+    return len(missing_rows)
 
 
 async def list_reviews(
@@ -179,3 +297,21 @@ async def list_reviews(
     rows = (await session.execute(items_stmt)).all()
     items = [(row[0], row[1]) for row in rows]
     return items, total_count
+
+
+async def list_review_history(
+    session: AsyncSession,
+    location_id: UUID,
+    *,
+    limit: int = 20,
+) -> list[tuple[ReviewHistory, ProviderType]]:
+    """List recent review change/deletion history entries for a location."""
+    stmt = (
+        select(ReviewHistory, LocationSource.provider)
+        .join(LocationSource, ReviewHistory.location_source_id == LocationSource.id)
+        .where(LocationSource.location_id == location_id)
+        .order_by(ReviewHistory.recorded_at.desc())
+        .limit(limit)
+    )
+    rows = (await session.execute(stmt)).all()
+    return [(row[0], row[1]) for row in rows]

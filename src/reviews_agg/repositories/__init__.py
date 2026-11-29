@@ -12,7 +12,14 @@ from reviews_agg.repositories.reviews import (
     bulk_upsert_reviews,
     count_text_reviews,
     get_latest_review_timestamp,
+    list_review_history,
     list_reviews,
+    mark_missing_reviews_deleted,
+)
+from reviews_agg.repositories.snapshots import (
+    create_source_snapshot,
+    get_previous_and_latest_snapshots,
+    list_source_snapshots,
 )
 from reviews_agg.repositories.sync_runs import create_sync_run, list_sync_runs
 
@@ -20,13 +27,18 @@ __all__ = [
     "bulk_upsert_reviews",
     "count_text_reviews",
     "create_location",
+    "create_source_snapshot",
     "create_sync_run",
     "get_latest_review_timestamp",
     "get_location_with_sources",
     "get_or_create_organization",
+    "get_previous_and_latest_snapshots",
     "list_locations",
+    "list_review_history",
     "list_reviews",
+    "list_source_snapshots",
     "list_sync_runs",
+    "mark_missing_reviews_deleted",
     "update_location_aggregates",
     "upsert_location_source",
 ]

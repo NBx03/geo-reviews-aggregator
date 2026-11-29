@@ -158,6 +158,11 @@ class SourceSyncReport(BaseModel):
     fetched: int = 0
     inserted: int = 0
     updated: int = 0
+    deleted: int = 0
+    pages_processed: int = 0
+    backfill_completed: bool | None = None
+    backfill_offset: int | None = None
+    stop_reason: str | None = None
     duration_ms: int = 0
     error_code: str | None = None
     error_message: str | None = None

@@ -1,15 +1,23 @@
 """2GIS reviews provider using public 2GIS reviews, ratings, facts, and catalog APIs."""
 
 import asyncio
+import contextlib
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
 import httpx
 from pydantic import ValidationError
+from tenacity import (
+    AsyncRetrying,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+    wait_none,
+)
 
 from reviews_agg.config import settings
 from reviews_agg.db.models import ProviderType
@@ -20,6 +28,7 @@ from reviews_agg.providers.base import (
     ProviderParseError,
     ProviderTimeoutError,
     RateLimitError,
+    ReviewPage,
 )
 from reviews_agg.providers.url_resolver import DEFAULT_USER_AGENT, parse_canonical_url
 from reviews_agg.schemas.domain import (
@@ -46,11 +55,15 @@ _CATALOG_BYID_FIELDS = (
     "items.org,items.rubrics,items.schedule,items.attribute_groups,items.reviews"
 )
 _CATALOG_BRANCHES_FIELDS = (
-    "items.point,items.address_name,items.full_address_name,"
-    "items.reviews,items.org,items.schedule"
+    "items.point,items.address_name,items.full_address_name,items.reviews,items.org,items.schedule"
 )
 _DEFAULT_PAGE_LIMIT = 50
 _AVG_CHECK_NUM_RE = re.compile(r"\d[\d\s\u00a0]*")
+_RETRYABLE_STATUS_CODES = frozenset({500, 502, 503, 504})
+
+
+class _RetryableHttpError(ProviderError):
+    """Internal retryable HTTP/transport error."""
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -389,6 +402,7 @@ class TwoGisProvider(BaseReviewProvider):
     """Provider fetching branch summary, extended metadata, and reviews from 2GIS APIs."""
 
     provider = ProviderType.TWOGIS
+    supports_streaming = True
 
     def __init__(
         self,
@@ -397,6 +411,8 @@ class TwoGisProvider(BaseReviewProvider):
         catalog_api_key: str | None = None,
         timeout_sec: float | None = None,
         page_delay_sec: float = 0.25,
+        max_retries: int = 3,
+        retry_wait_sec: float = 0.5,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.api_key = api_key or settings.TWOGIS_API_KEY or DEFAULT_TWOGIS_PUBLIC_KEY
@@ -409,6 +425,8 @@ class TwoGisProvider(BaseReviewProvider):
             timeout_sec if timeout_sec is not None else settings.DEFAULT_REQUEST_TIMEOUT_SEC
         )
         self.page_delay_sec = page_delay_sec
+        self.max_retries = max(1, max_retries)
+        self.retry_wait_sec = retry_wait_sec
         self._client = client
 
     def _default_headers(self) -> dict[str, str]:
@@ -418,35 +436,70 @@ class TwoGisProvider(BaseReviewProvider):
             "User-Agent": DEFAULT_USER_AGENT,
         }
 
-    async def _get_json(
+    async def _request_json_with_retry(
         self,
         client: httpx.AsyncClient,
         url: str,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        try:
-            response = await client.get(url, params=params, headers=self._default_headers())
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(f"2GIS request timed out for {url}: {exc}") from exc
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"2GIS HTTP request failed for {url}: {exc}") from exc
-
-        if response.status_code == 429:
-            raise RateLimitError("2GIS API rate limit exceeded (HTTP 429).")
-        if response.status_code >= 400:
-            raise ProviderError(
-                f"2GIS API returned HTTP {response.status_code} for {url}",
-                code=f"HTTP_{response.status_code}",
+        wait_strategy = (
+            wait_exponential(
+                multiplier=self.retry_wait_sec,
+                min=self.retry_wait_sec,
+                max=max(self.retry_wait_sec * 4, self.retry_wait_sec),
             )
+            if self.retry_wait_sec > 0
+            else wait_none()
+        )
+        retryer = AsyncRetrying(
+            stop=stop_after_attempt(self.max_retries),
+            wait=wait_strategy,
+            retry=retry_if_exception_type(
+                (RateLimitError, ProviderTimeoutError, _RetryableHttpError)
+            ),
+            reraise=True,
+        )
 
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ProviderParseError(f"Invalid JSON returned by 2GIS API for {url}") from exc
+        async for attempt in retryer:
+            with attempt:
+                try:
+                    response = await client.get(
+                        url,
+                        params=params,
+                        headers=self._default_headers(),
+                    )
+                except httpx.TimeoutException as exc:
+                    raise ProviderTimeoutError(f"2GIS request timed out for {url}: {exc}") from exc
+                except httpx.TransportError as exc:
+                    raise _RetryableHttpError(f"2GIS transport error for {url}: {exc}") from exc
+                except httpx.HTTPError as exc:
+                    raise ProviderError(f"2GIS HTTP request failed for {url}: {exc}") from exc
 
-        if not isinstance(payload, dict):
-            raise ProviderParseError("Expected JSON object from 2GIS API.")
-        return payload
+                if response.status_code == 429:
+                    raise RateLimitError("2GIS API rate limit exceeded (HTTP 429).")
+                if response.status_code in _RETRYABLE_STATUS_CODES:
+                    raise _RetryableHttpError(
+                        f"2GIS API returned HTTP {response.status_code} for {url}",
+                        code=f"HTTP_{response.status_code}",
+                    )
+                if response.status_code >= 400:
+                    raise ProviderError(
+                        f"2GIS API returned HTTP {response.status_code} for {url}",
+                        code=f"HTTP_{response.status_code}",
+                    )
+
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    raise ProviderParseError(
+                        f"Invalid JSON returned by 2GIS API for {url}"
+                    ) from exc
+
+                if not isinstance(payload, dict):
+                    raise ProviderParseError("Expected JSON object from 2GIS API.")
+                return payload
+
+        raise ProviderError(f"2GIS request exhausted retries for {url}")
 
     async def _fetch_ratings_data(
         self,
@@ -454,7 +507,7 @@ class TwoGisProvider(BaseReviewProvider):
         external_place_id: str,
     ) -> tuple[dict[str, int], int | None]:
         url = f"https://public-api.reviews.2gis.com/2.0/objects/{external_place_id}/ratings"
-        payload = await self._get_json(client, url, params={"key": self.api_key})
+        payload = await self._request_json_with_retry(client, url, params={"key": self.api_key})
         return _parse_rating_breakdown(payload)
 
     async def _fetch_summary_text(
@@ -463,7 +516,7 @@ class TwoGisProvider(BaseReviewProvider):
         external_place_id: str,
     ) -> str | None:
         url = f"https://public-api.reviews.2gis.com/2.0/objects/{external_place_id}/summary"
-        payload = await self._get_json(
+        payload = await self._request_json_with_retry(
             client,
             url,
             params={"locale": "ru_RU", "key": self.api_key},
@@ -476,10 +529,8 @@ class TwoGisProvider(BaseReviewProvider):
         client: httpx.AsyncClient,
         external_place_id: str,
     ) -> list[ReviewFact]:
-        url = (
-            f"https://public-api.reviews.2gis.com/2.0/objects/branch/{external_place_id}/facts"
-        )
-        payload = await self._get_json(
+        url = f"https://public-api.reviews.2gis.com/2.0/objects/branch/{external_place_id}/facts"
+        payload = await self._request_json_with_retry(
             client,
             url,
             params={"is_advertiser": "false", "locale": "ru_RU", "key": self.api_key},
@@ -499,7 +550,7 @@ class TwoGisProvider(BaseReviewProvider):
             "fields": _CATALOG_BYID_FIELDS,
             "key": self.catalog_api_key,
         }
-        payload = await self._get_json(client, url, params=params)
+        payload = await self._request_json_with_retry(client, url, params=params)
         meta = payload.get("meta")
         if isinstance(meta, dict) and meta.get("code") not in (None, 200):
             raise ProviderError(
@@ -511,144 +562,13 @@ class TwoGisProvider(BaseReviewProvider):
             return None
         return items[0]
 
-    async def fetch(
-        self,
-        external_place_id: str,
-        canonical_url: str,
-        *,
-        since_dt: datetime | None = None,
-        max_reviews: int | None = None,
-    ) -> ProviderFetchResult:
-        """Fetch branch summary, extended metadata, and reviews from 2GIS."""
-        normalized_since = (
-            since_dt.replace(tzinfo=UTC)
-            if since_dt is not None and since_dt.tzinfo is None
-            else since_dt.astimezone(UTC)
-            if since_dt is not None
-            else None
-        )
-
-        if self._client is not None:
-            return await self._fetch_with_client(
-                self._client,
-                external_place_id,
-                canonical_url,
-                since_dt=normalized_since,
-                max_reviews=max_reviews,
-            )
-
-        async with httpx.AsyncClient(timeout=self.timeout_sec) as owned_client:
-            return await self._fetch_with_client(
-                owned_client,
-                external_place_id,
-                canonical_url,
-                since_dt=normalized_since,
-                max_reviews=max_reviews,
-            )
-
-    async def _fetch_with_client(
+    async def _collect_auxiliary_metadata(
         self,
         client: httpx.AsyncClient,
         external_place_id: str,
         canonical_url: str,
-        *,
-        since_dt: datetime | None,
-        max_reviews: int | None,
-    ) -> ProviderFetchResult:
-        base_reviews_url = (
-            f"https://public-api.reviews.2gis.com/3.0/branches/{external_place_id}/reviews"
-        )
-
-        collected: list[NormalizedReview] = []
-        raw_reviews_for_emojis: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        first_meta: dict[str, Any] = {}
-
-        offset = 0
-        next_link: str | None = None
-        page_index = 0
-
-        while True:
-            if max_reviews is not None and max_reviews <= 0:
-                break
-
-            if page_index > 0 and self.page_delay_sec > 0:
-                await asyncio.sleep(self.page_delay_sec)
-
-            if next_link is not None:
-                payload = await self._get_json(client, next_link)
-            else:
-                params = {
-                    "limit": _DEFAULT_PAGE_LIMIT,
-                    "offset": offset,
-                    "is_advertiser": "false",
-                    "fields": _REVIEWS_FIELDS,
-                    "sort_by": "date_edited",
-                    "key": self.api_key,
-                    "locale": "ru_RU",
-                }
-                payload = await self._get_json(client, base_reviews_url, params=params)
-
-            meta = payload.get("meta")
-            if not isinstance(meta, dict):
-                raise ProviderParseError("2GIS reviews response is missing 'meta' object.")
-            if page_index == 0:
-                first_meta = meta
-
-            reviews_raw = payload.get("reviews")
-            if not isinstance(reviews_raw, list):
-                raise ProviderParseError("2GIS reviews response 'reviews' must be a list.")
-            if not reviews_raw:
-                break
-
-            stop_pagination = False
-            for raw_item in reviews_raw:
-                if not isinstance(raw_item, dict):
-                    raise ProviderParseError("2GIS review item must be a JSON object.")
-                try:
-                    review = _map_review(raw_item)
-                except (KeyError, TypeError, ValueError, ValidationError) as exc:
-                    raise ProviderParseError(f"Failed to parse 2GIS review item: {exc}") from exc
-
-                if review.external_review_id in seen_ids:
-                    continue
-                seen_ids.add(review.external_review_id)
-                raw_reviews_for_emojis.append(raw_item)
-
-                effective_dt = review.edited_at or review.published_at
-                if since_dt is not None and effective_dt is not None and effective_dt < since_dt:
-                    stop_pagination = True
-                    continue
-
-                collected.append(review)
-                if max_reviews is not None and len(collected) >= max_reviews:
-                    collected = collected[:max_reviews]
-                    stop_pagination = True
-                    break
-
-            if stop_pagination:
-                break
-
-            candidate_next = meta.get("next_link")
-            if isinstance(candidate_next, str) and candidate_next.strip():
-                next_link = candidate_next.strip()
-                page_index += 1
-                continue
-
-            if len(reviews_raw) < _DEFAULT_PAGE_LIMIT:
-                break
-
-            total_count = meta.get("total_count")
-            if total_count is not None and offset + len(reviews_raw) >= int(total_count):
-                break
-
-            next_link = None
-            offset += _DEFAULT_PAGE_LIMIT
-            page_index += 1
-
-        # Best-effort concurrent enrichment from auxiliary 2GIS endpoints:
-        # /2.0/objects/{id}/ratings counts rated 2GIS evaluations only, whereas
-        # branch_reviews_count also includes unrated and partner reviews (Flamp, Otello, etc.).
+    ) -> tuple[dict[str, int], int | None, str | None, float | None, float | None, SourceMetadata]:
+        """Concurrently fetch best-effort auxiliary endpoints for summary enrichment."""
         aux_tasks: list[Any] = [
             self._fetch_ratings_data(client, external_place_id),
             self._fetch_summary_text(client, external_place_id),
@@ -704,7 +624,6 @@ class TwoGisProvider(BaseReviewProvider):
 
         source_metadata.ai_summary = ai_summary
         source_metadata.facts = facts
-        source_metadata.emojis = _parse_emojis(reviews_raw=raw_reviews_for_emojis)
 
         if lat is None or lon is None:
             try:
@@ -716,26 +635,317 @@ class TwoGisProvider(BaseReviewProvider):
             except InvalidUrlError:
                 pass
 
-        branch_rating = first_meta.get("branch_rating")
-        rating_decimal = Decimal(str(branch_rating)) if branch_rating is not None else None
-        reviews_count_raw = first_meta.get("branch_reviews_count")
-        if reviews_count_raw is None:
-            reviews_count_raw = first_meta.get("total_count")
-        reviews_count = int(reviews_count_raw) if reviews_count_raw is not None else None
+        return rating_breakdown, ratings_count, parsed_address, lat, lon, source_metadata
 
-        summary = NormalizedSummary(
-            provider=self.provider,
-            external_place_id=external_place_id,
-            canonical_url=canonical_url,
-            rating=rating_decimal,
-            ratings_count=ratings_count,
-            reviews_count=reviews_count,
-            parsed_address=parsed_address,
-            latitude=lat,
-            longitude=lon,
-            rating_breakdown=rating_breakdown,
-            metadata=source_metadata,
+    async def iter_pages(
+        self,
+        external_place_id: str,
+        canonical_url: str,
+        *,
+        start_offset: int = 0,
+        since_dt: datetime | None = None,
+        max_reviews: int | None = None,
+    ) -> AsyncIterator[ReviewPage]:
+        """Yield 2GIS review pages starting from start_offset for resumable syncing."""
+        normalized_since = (
+            since_dt.replace(tzinfo=UTC)
+            if since_dt is not None and since_dt.tzinfo is None
+            else since_dt.astimezone(UTC)
+            if since_dt is not None
+            else None
         )
+
+        if self._client is not None:
+            async for page in self._iter_pages_with_client(
+                self._client,
+                external_place_id,
+                canonical_url,
+                start_offset=start_offset,
+                since_dt=normalized_since,
+                max_reviews=max_reviews,
+            ):
+                yield page
+            return
+
+        async with httpx.AsyncClient(timeout=self.timeout_sec) as owned_client:
+            async for page in self._iter_pages_with_client(
+                owned_client,
+                external_place_id,
+                canonical_url,
+                start_offset=start_offset,
+                since_dt=normalized_since,
+                max_reviews=max_reviews,
+            ):
+                yield page
+
+    async def _iter_pages_with_client(
+        self,
+        client: httpx.AsyncClient,
+        external_place_id: str,
+        canonical_url: str,
+        *,
+        start_offset: int,
+        since_dt: datetime | None,
+        max_reviews: int | None,
+    ) -> AsyncIterator[ReviewPage]:
+        base_reviews_url = (
+            f"https://public-api.reviews.2gis.com/3.0/branches/{external_place_id}/reviews"
+        )
+
+        # Fetch auxiliary enrichment alongside or before first page so page 0 carries full summary.
+        aux_task = asyncio.create_task(
+            self._collect_auxiliary_metadata(client, external_place_id, canonical_url)
+        )
+
+        seen_ids: set[str] = set()
+        total_emitted = 0
+        offset = max(0, start_offset)
+        next_link: str | None = None
+        page_index = 0
+        summary_attached = False
+        aux_data: (
+            tuple[
+                dict[str, int], int | None, str | None, float | None, float | None, SourceMetadata
+            ]
+            | None
+        ) = None
+
+        try:
+            while True:
+                if max_reviews is not None and max_reviews <= 0:
+                    if aux_data is None:
+                        aux_data = await aux_task
+                    (
+                        rating_breakdown,
+                        ratings_count,
+                        parsed_address,
+                        lat,
+                        lon,
+                        source_metadata,
+                    ) = aux_data
+                    empty_summary = NormalizedSummary(
+                        provider=self.provider,
+                        external_place_id=external_place_id,
+                        canonical_url=canonical_url,
+                        ratings_count=ratings_count,
+                        parsed_address=parsed_address,
+                        latitude=lat,
+                        longitude=lon,
+                        rating_breakdown=rating_breakdown,
+                        metadata=source_metadata,
+                    )
+                    yield ReviewPage(
+                        reviews=[],
+                        offset=offset,
+                        next_offset=offset,
+                        has_more=False,
+                        summary=empty_summary,
+                    )
+                    return
+
+                if page_index > 0 and self.page_delay_sec > 0:
+                    await asyncio.sleep(self.page_delay_sec)
+
+                if next_link is not None:
+                    payload = await self._request_json_with_retry(client, next_link)
+                else:
+                    params = {
+                        "limit": _DEFAULT_PAGE_LIMIT,
+                        "offset": offset,
+                        "is_advertiser": "false",
+                        "fields": _REVIEWS_FIELDS,
+                        "sort_by": "date_edited",
+                        "key": self.api_key,
+                        "locale": "ru_RU",
+                    }
+                    payload = await self._request_json_with_retry(
+                        client,
+                        base_reviews_url,
+                        params=params,
+                    )
+
+                meta = payload.get("meta")
+                if not isinstance(meta, dict):
+                    raise ProviderParseError("2GIS reviews response is missing 'meta' object.")
+
+                reviews_raw = payload.get("reviews")
+                if not isinstance(reviews_raw, list):
+                    raise ProviderParseError("2GIS reviews response 'reviews' must be a list.")
+
+                page_summary: NormalizedSummary | None = None
+                if not summary_attached:
+                    if aux_data is None:
+                        aux_data = await aux_task
+                    (
+                        rating_breakdown,
+                        ratings_count,
+                        parsed_address,
+                        lat,
+                        lon,
+                        source_metadata,
+                    ) = aux_data
+                    page_emojis = _parse_emojis(reviews_raw=reviews_raw)
+                    page_meta = source_metadata.model_copy(update={"emojis": page_emojis})
+
+                    branch_rating = meta.get("branch_rating")
+                    rating_decimal = (
+                        Decimal(str(branch_rating)) if branch_rating is not None else None
+                    )
+                    reviews_count_raw = meta.get("branch_reviews_count")
+                    if reviews_count_raw is None:
+                        reviews_count_raw = meta.get("total_count")
+                    reviews_count = (
+                        int(reviews_count_raw) if reviews_count_raw is not None else None
+                    )
+
+                    page_summary = NormalizedSummary(
+                        provider=self.provider,
+                        external_place_id=external_place_id,
+                        canonical_url=canonical_url,
+                        rating=rating_decimal,
+                        ratings_count=ratings_count,
+                        reviews_count=reviews_count,
+                        parsed_address=parsed_address,
+                        latitude=lat,
+                        longitude=lon,
+                        rating_breakdown=rating_breakdown,
+                        metadata=page_meta,
+                    )
+                    summary_attached = True
+
+                if not reviews_raw:
+                    if page_index == 0:
+                        yield ReviewPage(
+                            reviews=[],
+                            offset=offset,
+                            next_offset=offset,
+                            has_more=False,
+                            summary=page_summary,
+                        )
+                    return
+
+                page_reviews: list[NormalizedReview] = []
+                reached_since_cutoff = False
+                hit_max_reviews = False
+                consumed_raw = 0
+
+                for raw_item in reviews_raw:
+                    consumed_raw += 1
+                    if not isinstance(raw_item, dict):
+                        raise ProviderParseError("2GIS review item must be a JSON object.")
+                    try:
+                        review = _map_review(raw_item)
+                    except (KeyError, TypeError, ValueError, ValidationError) as exc:
+                        raise ProviderParseError(
+                            f"Failed to parse 2GIS review item: {exc}"
+                        ) from exc
+
+                    if review.external_review_id in seen_ids:
+                        continue
+                    seen_ids.add(review.external_review_id)
+
+                    effective_dt = review.edited_at or review.published_at
+                    if (
+                        since_dt is not None
+                        and effective_dt is not None
+                        and effective_dt < since_dt
+                    ):
+                        reached_since_cutoff = True
+                        continue
+
+                    page_reviews.append(review)
+                    total_emitted += 1
+                    if max_reviews is not None and total_emitted >= max_reviews:
+                        hit_max_reviews = True
+                        break
+
+                candidate_next = meta.get("next_link")
+                has_next_link = isinstance(candidate_next, str) and bool(candidate_next.strip())
+                total_count = meta.get("total_count")
+                server_has_more = has_next_link or (
+                    len(reviews_raw) >= _DEFAULT_PAGE_LIMIT
+                    and (total_count is None or offset + len(reviews_raw) < int(total_count))
+                )
+
+                if hit_max_reviews:
+                    next_offset = offset + consumed_raw
+                    has_more = server_has_more or (consumed_raw < len(reviews_raw))
+                    yield ReviewPage(
+                        reviews=page_reviews,
+                        offset=offset,
+                        next_offset=next_offset,
+                        has_more=has_more,
+                        summary=page_summary,
+                        reached_since_cutoff=reached_since_cutoff,
+                    )
+                    return
+
+                next_offset = offset + len(reviews_raw)
+                if reached_since_cutoff:
+                    yield ReviewPage(
+                        reviews=page_reviews,
+                        offset=offset,
+                        next_offset=next_offset,
+                        has_more=False,
+                        summary=page_summary,
+                        reached_since_cutoff=True,
+                    )
+                    return
+
+                yield ReviewPage(
+                    reviews=page_reviews,
+                    offset=offset,
+                    next_offset=next_offset,
+                    has_more=server_has_more,
+                    summary=page_summary,
+                    reached_since_cutoff=False,
+                )
+
+                if not server_has_more:
+                    return
+
+                next_link = candidate_next.strip() if has_next_link else None
+                offset = next_offset
+                page_index += 1
+        finally:
+            if not aux_task.done():
+                aux_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await aux_task
+
+    async def fetch(
+        self,
+        external_place_id: str,
+        canonical_url: str,
+        *,
+        since_dt: datetime | None = None,
+        max_reviews: int | None = None,
+    ) -> ProviderFetchResult:
+        """Fetch branch summary, extended metadata, and reviews from 2GIS."""
+        collected: list[NormalizedReview] = []
+        summary: NormalizedSummary | None = None
+
+        async for page in self.iter_pages(
+            external_place_id,
+            canonical_url,
+            start_offset=0,
+            since_dt=since_dt,
+            max_reviews=max_reviews,
+        ):
+            if page.summary is not None:
+                summary = page.summary
+            collected.extend(page.reviews)
+
+        if summary is None:
+            summary = NormalizedSummary(
+                provider=self.provider,
+                external_place_id=external_place_id,
+                canonical_url=canonical_url,
+            )
+        if collected:
+            summary.metadata.emojis = _parse_emojis(
+                reviews_raw=[rev.raw_payload for rev in collected]
+            )
         return ProviderFetchResult(summary=summary, reviews=collected)
 
     async def discover_branches(
@@ -808,8 +1018,9 @@ class TwoGisProvider(BaseReviewProvider):
             }
             if region_id is not None:
                 params["region_id"] = region_id
+
             try:
-                payload = await self._get_json(client, url, params=params)
+                payload = await self._request_json_with_retry(client, url, params=params)
             except ProviderError as exc:
                 logger.warning("2GIS org branches query failed for org_id=%s: %s", org_id, exc)
                 break

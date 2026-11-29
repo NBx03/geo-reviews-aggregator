@@ -196,6 +196,10 @@ def sync_cmd(
         int | None,
         typer.Option("--max-reviews", min=1, help="Max reviews per provider."),
     ] = None,
+    time_budget: Annotated[
+        float | None,
+        typer.Option("--time-budget", min=0.1, help="Soft per-source time budget in seconds."),
+    ] = None,
 ) -> None:
     """Synchronize reviews and ratings for a location."""
     loc_uuid = _parse_uuid(location_id)
@@ -207,6 +211,7 @@ def sync_cmd(
             providers=providers,
             mode=mode,
             max_reviews=max_reviews,
+            time_budget_sec=time_budget,
         )
 
     try:
@@ -221,6 +226,7 @@ def sync_cmd(
     table.add_column("Rating", justify="right")
     table.add_column("Ratings / Reviews", justify="right")
     table.add_column("Fetched / Ins / Upd", justify="right")
+    table.add_column("Pages / Stop")
     table.add_column("Duration", justify="right")
     table.add_column("Error")
 
@@ -231,6 +237,11 @@ def sync_cmd(
             f"{src.reviews_count if src.reviews_count is not None else '-'}"
         )
         delta_str = f"{src.fetched} / {src.inserted} / {src.updated}"
+        pages_stop = (
+            f"{src.pages_processed} ({src.stop_reason or '-'})"
+            if src.pages_processed or src.stop_reason
+            else "-"
+        )
         error_str = (
             f"{src.error_code}: {src.error_message}"
             if src.error_code or src.error_message
@@ -242,6 +253,7 @@ def sync_cmd(
             rating_str,
             counts_str,
             delta_str,
+            pages_stop,
             f"{src.duration_ms} ms",
             error_str,
         )

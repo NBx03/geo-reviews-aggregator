@@ -507,3 +507,490 @@ class TestSyncServiceIntegration:
                 assert created_2 == []
         finally:
             await _cleanup_org(session_factory, org_name)
+
+
+def _build_test_review(
+    review_id: str,
+    *,
+    rating: int = 5,
+    text: str = "Отлично",
+    published_at: datetime | None = None,
+    official_reply: object | None = None,
+):
+    from datetime import UTC, datetime
+
+    from reviews_agg.schemas.domain import NormalizedReview, OfficialReply
+
+    reply_obj = official_reply if isinstance(official_reply, OfficialReply) else None
+    return NormalizedReview(
+        external_review_id=review_id,
+        rating=rating,
+        text=text,
+        published_at=published_at or datetime(2026, 3, 1, 12, 0, tzinfo=UTC),
+        author_name="Иван",
+        official_reply=reply_obj,
+    )
+
+
+def _make_mutable_batch_provider():
+    from decimal import Decimal
+
+    from reviews_agg.db.models import ProviderType
+    from reviews_agg.providers.base import BaseReviewProvider
+    from reviews_agg.schemas.domain import NormalizedSummary, ProviderFetchResult
+
+    class _MutableBatchProvider(BaseReviewProvider):
+        def __init__(self) -> None:
+            self.reviews = []
+            self.summary = NormalizedSummary(
+                provider=ProviderType.TWOGIS,
+                external_place_id="70000001099990001",
+                rating=Decimal("4.6"),
+                ratings_count=100,
+                reviews_count=2,
+            )
+
+        async def fetch(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            since_dt=None,
+            max_reviews=None,
+        ) -> ProviderFetchResult:
+            return ProviderFetchResult(reviews=list(self.reviews), summary=self.summary)
+
+    return _MutableBatchProvider()
+
+
+def _make_streaming_provider(
+    pages_data, *, fail_at_offset: int | None = None, page_delay_sec: float = 0.0
+):
+    import asyncio
+
+    from reviews_agg.providers.base import BaseReviewProvider, RateLimitError
+    from reviews_agg.schemas.domain import ProviderFetchResult
+
+    class _StreamingFakeProvider(BaseReviewProvider):
+        supports_streaming = True
+
+        def __init__(self) -> None:
+            self.pages_data = pages_data
+            self.fail_at_offset = fail_at_offset
+            self.page_delay_sec = page_delay_sec
+            self.seen_start_offsets: list[int] = []
+
+        async def iter_pages(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            start_offset: int = 0,
+            since_dt=None,
+            max_reviews=None,
+        ):
+            self.seen_start_offsets.append(start_offset)
+            for page in self.pages_data:
+                if page.offset < start_offset:
+                    continue
+                if self.fail_at_offset is not None and page.offset == self.fail_at_offset:
+                    raise RateLimitError("simulated rate limit")
+                if self.page_delay_sec > 0:
+                    await asyncio.sleep(self.page_delay_sec)
+                yield page
+
+        async def fetch(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            since_dt=None,
+            max_reviews=None,
+        ) -> ProviderFetchResult:
+            reviews = [r for page in self.pages_data for r in page.reviews]
+            summary = self.pages_data[0].summary if self.pages_data else None
+            return ProviderFetchResult(reviews=reviews, summary=summary)
+
+    return _StreamingFakeProvider()
+
+
+async def test_review_history_versioning_unchanged_vs_updated(session_factory) -> None:
+    from reviews_agg.db.models import ProviderType, ReviewChangeType, SyncMode
+    from reviews_agg.repositories import list_review_history
+    from reviews_agg.schemas.domain import OfficialReply
+
+    org_name = "Test Org History Versioning"
+    provider = _make_mutable_batch_provider()
+    provider.reviews = [
+        _build_test_review("rev-1", rating=5, text="Первоначальный текст"),
+        _build_test_review("rev-2", rating=4, text="Хорошо"),
+    ]
+    service = SyncService(session_factory, providers={ProviderType.TWOGIS: provider})
+
+    try:
+        location, _ = await service.add_location_with_urls(
+            org_name,
+            "Точка История",
+            ["https://2gis.ru/firm/70000001099990001"],
+        )
+
+        # First sync inserts reviews without history entries
+        r1 = await service.sync_location(location.id, mode=SyncMode.FULL)
+        assert r1.sources[0].inserted == 2
+
+        async with session_factory() as session:
+            assert await list_review_history(session, location.id) == []
+
+        # Second sync with identical payload records no updates and no history
+        r2 = await service.sync_location(location.id, mode=SyncMode.FULL)
+        assert r2.sources[0].updated == 0
+
+        async with session_factory() as session:
+            assert await list_review_history(session, location.id) == []
+
+        # Third sync updates rev-1 text and adds an official reply
+        provider.reviews = [
+            _build_test_review(
+                "rev-1",
+                rating=5,
+                text="Обновленный текст",
+                official_reply=OfficialReply(text="Спасибо за отзыв!"),
+            ),
+            _build_test_review("rev-2", rating=4, text="Хорошо"),
+        ]
+        r3 = await service.sync_location(location.id, mode=SyncMode.FULL)
+        assert r3.sources[0].updated == 1
+
+        async with session_factory() as session:
+            history = await list_review_history(session, location.id)
+            assert len(history) == 1
+            entry, prov = history[0]
+            assert prov == ProviderType.TWOGIS
+            assert entry.external_review_id == "rev-1"
+            assert entry.change_type == ReviewChangeType.UPDATED
+            assert set(entry.changed_fields) == {"text", "official_reply"}
+            assert entry.old_text == "Первоначальный текст"
+            assert entry.new_text == "Обновленный текст"
+            assert entry.old_official_reply is None
+            assert entry.new_official_reply is not None
+            assert entry.new_official_reply["text"] == "Спасибо за отзыв!"
+    finally:
+        await _cleanup_org(session_factory, org_name)
+
+
+async def test_source_snapshots_append_only(session_factory) -> None:
+    from decimal import Decimal
+
+    from reviews_agg.db.models import ProviderType, SyncMode
+    from reviews_agg.repositories import get_previous_and_latest_snapshots, list_source_snapshots
+    from reviews_agg.schemas.domain import NormalizedSummary
+
+    org_name = "Test Org Snapshots"
+    provider = _make_mutable_batch_provider()
+    provider.reviews = [_build_test_review("snap-1", rating=5, text="Норм")]
+    service = SyncService(session_factory, providers={ProviderType.TWOGIS: provider})
+
+    try:
+        location, sources = await service.add_location_with_urls(
+            org_name,
+            "Точка Снимки",
+            ["https://2gis.ru/firm/70000001099990002"],
+        )
+        source_id = sources[0].id
+
+        provider.summary = NormalizedSummary(
+            provider=ProviderType.TWOGIS,
+            external_place_id="70000001099990002",
+            rating=Decimal("4.6"),
+            ratings_count=100,
+            reviews_count=10,
+        )
+        await service.sync_location(location.id, mode=SyncMode.DELTA)
+
+        provider.summary = NormalizedSummary(
+            provider=ProviderType.TWOGIS,
+            external_place_id="70000001099990002",
+            rating=Decimal("4.8"),
+            ratings_count=110,
+            reviews_count=12,
+        )
+        await service.sync_location(location.id, mode=SyncMode.DELTA)
+
+        async with session_factory() as session:
+            snapshots = await list_source_snapshots(session, source_id)
+            assert len(snapshots) == 2
+            prev, latest = await get_previous_and_latest_snapshots(session, source_id)
+            assert prev is not None and latest is not None
+            assert prev.rating == Decimal("4.6")
+            assert prev.ratings_count == 100
+            assert latest.rating == Decimal("4.8")
+            assert latest.ratings_count == 110
+    finally:
+        await _cleanup_org(session_factory, org_name)
+
+
+async def test_soft_delete_and_restore_on_full_sync(session_factory) -> None:
+    from sqlalchemy import select
+
+    from reviews_agg.db.models import ProviderType, Review, ReviewChangeType, SyncMode
+    from reviews_agg.repositories import list_review_history
+
+    org_name = "Test Org Soft Delete"
+    provider = _make_mutable_batch_provider()
+    provider.reviews = [
+        _build_test_review("sd-1", rating=5, text="Остался"),
+        _build_test_review("sd-2", rating=2, text="Исчезнет временно"),
+    ]
+    service = SyncService(session_factory, providers={ProviderType.TWOGIS: provider})
+
+    try:
+        location, sources = await service.add_location_with_urls(
+            org_name,
+            "Точка Мягкое Удаление",
+            ["https://2gis.ru/firm/70000001099990003"],
+        )
+        source_id = sources[0].id
+
+        await service.sync_location(location.id, mode=SyncMode.FULL)
+
+        # sd-2 disappears during next FULL sync
+        provider.reviews = [_build_test_review("sd-1", rating=5, text="Остался")]
+        report_del = await service.sync_location(location.id, mode=SyncMode.FULL)
+        assert report_del.sources[0].deleted == 1
+
+        async with session_factory() as session:
+            row = (
+                await session.execute(
+                    select(Review).where(
+                        Review.location_source_id == source_id,
+                        Review.external_review_id == "sd-2",
+                    )
+                )
+            ).scalar_one()
+            assert row.is_deleted_at_source is True
+            assert row.deleted_at_source_at is not None
+
+            history = await list_review_history(session, location.id)
+            assert any(h.change_type == ReviewChangeType.DELETED_AT_SOURCE for h, _ in history)
+
+        # sd-2 reappears on subsequent sync -> restored
+        provider.reviews = [
+            _build_test_review("sd-1", rating=5, text="Остался"),
+            _build_test_review("sd-2", rating=2, text="Исчезнет временно"),
+        ]
+        await service.sync_location(location.id, mode=SyncMode.FULL)
+
+        async with session_factory() as session:
+            row = (
+                await session.execute(
+                    select(Review).where(
+                        Review.location_source_id == source_id,
+                        Review.external_review_id == "sd-2",
+                    )
+                )
+            ).scalar_one()
+            assert row.is_deleted_at_source is False
+            assert row.deleted_at_source_at is None
+
+            history = await list_review_history(session, location.id)
+            assert any(h.change_type == ReviewChangeType.RESTORED_AT_SOURCE for h, _ in history)
+    finally:
+        await _cleanup_org(session_factory, org_name)
+
+
+async def test_streaming_resume_after_mid_pagination_error(session_factory) -> None:
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from reviews_agg.db.models import LocationSource, ProviderType, Review, SyncMode, SyncStatus
+    from reviews_agg.providers.base import ReviewPage
+    from reviews_agg.schemas.domain import NormalizedSummary
+
+    org_name = "Test Org Streaming Resume"
+    summary = NormalizedSummary(
+        provider=ProviderType.TWOGIS,
+        external_place_id="70000001099990004",
+        rating=Decimal("4.7"),
+        ratings_count=50,
+        reviews_count=5,
+    )
+    pages = [
+        ReviewPage(
+            reviews=[_build_test_review("p1"), _build_test_review("p2")],
+            offset=0,
+            next_offset=2,
+            has_more=True,
+            summary=summary,
+        ),
+        ReviewPage(
+            reviews=[_build_test_review("p3"), _build_test_review("p4")],
+            offset=2,
+            next_offset=4,
+            has_more=True,
+            summary=summary,
+        ),
+        ReviewPage(
+            reviews=[_build_test_review("p5")],
+            offset=4,
+            next_offset=5,
+            has_more=False,
+            summary=summary,
+        ),
+    ]
+    provider = _make_streaming_provider(pages, fail_at_offset=2)
+    service = SyncService(session_factory, providers={ProviderType.TWOGIS: provider})
+
+    try:
+        location, sources = await service.add_location_with_urls(
+            org_name,
+            "Точка Чекпоинт",
+            ["https://2gis.ru/firm/70000001099990004"],
+        )
+        source_id = sources[0].id
+
+        # Run 1 fails at offset 2 -> page 1 saved, checkpoint stays at 2
+        r1 = await service.sync_location(location.id, mode=SyncMode.FULL)
+        src1 = r1.sources[0]
+        assert src1.status == SyncStatus.PARTIAL
+        assert src1.pages_processed == 1
+        assert src1.backfill_completed is False
+        assert src1.backfill_offset == 2
+
+        async with session_factory() as session:
+            saved_ids = list(
+                (
+                    await session.execute(
+                        select(Review.external_review_id).where(
+                            Review.location_source_id == source_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert sorted(saved_ids) == ["p1", "p2"]
+            db_source = await session.get(LocationSource, source_id)
+            assert db_source is not None
+            assert db_source.backfill_offset == 2
+            assert db_source.backfill_completed is False
+
+        # Run 2 resumes automatically from offset 2 and finishes backfill
+        provider.fail_at_offset = None
+        r2 = await service.sync_location(location.id, mode=SyncMode.DELTA)
+        src2 = r2.sources[0]
+        assert provider.seen_start_offsets == [0, 2]
+        assert src2.status == SyncStatus.SUCCESS
+        assert src2.stop_reason == "completed"
+        assert src2.pages_processed == 2
+        assert src2.backfill_completed is True
+        assert src2.backfill_offset == 0
+
+        async with session_factory() as session:
+            saved_ids = list(
+                (
+                    await session.execute(
+                        select(Review.external_review_id).where(
+                            Review.location_source_id == source_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert sorted(saved_ids) == ["p1", "p2", "p3", "p4", "p5"]
+            db_source = await session.get(LocationSource, source_id)
+            assert db_source is not None
+            assert db_source.backfill_completed is True
+            assert db_source.backfill_offset == 0
+    finally:
+        await _cleanup_org(session_factory, org_name)
+
+
+async def test_streaming_time_budget_exceeded_partial_then_complete(session_factory) -> None:
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from reviews_agg.db.models import LocationSource, ProviderType, Review, SyncMode, SyncStatus
+    from reviews_agg.providers.base import ReviewPage
+    from reviews_agg.schemas.domain import NormalizedSummary
+
+    org_name = "Test Org Time Budget"
+    summary = NormalizedSummary(
+        provider=ProviderType.TWOGIS,
+        external_place_id="70000001099990005",
+        rating=Decimal("4.9"),
+        ratings_count=30,
+        reviews_count=5,
+    )
+    pages = [
+        ReviewPage(
+            reviews=[_build_test_review("tb1"), _build_test_review("tb2")],
+            offset=0,
+            next_offset=2,
+            has_more=True,
+            summary=summary,
+        ),
+        ReviewPage(
+            reviews=[_build_test_review("tb3"), _build_test_review("tb4")],
+            offset=2,
+            next_offset=4,
+            has_more=True,
+            summary=summary,
+        ),
+        ReviewPage(
+            reviews=[_build_test_review("tb5")],
+            offset=4,
+            next_offset=5,
+            has_more=False,
+            summary=summary,
+        ),
+    ]
+    provider = _make_streaming_provider(pages, page_delay_sec=0.06)
+    service = SyncService(session_factory, providers={ProviderType.TWOGIS: provider})
+
+    try:
+        location, sources = await service.add_location_with_urls(
+            org_name,
+            "Точка Лимит Времени",
+            ["https://2gis.ru/firm/70000001099990005"],
+        )
+        source_id = sources[0].id
+
+        # Page 1 sleeps 0.06s >= budget 0.04s -> cleanly stops after page 1
+        r1 = await service.sync_location(location.id, mode=SyncMode.FULL, time_budget_sec=0.04)
+        src1 = r1.sources[0]
+        assert src1.status == SyncStatus.PARTIAL
+        assert src1.stop_reason == "time_budget_exceeded"
+        assert src1.pages_processed == 1
+        assert src1.backfill_completed is False
+        assert src1.backfill_offset == 2
+
+        # Next delta sync without budget completes remaining pages
+        provider.page_delay_sec = 0.0
+        r2 = await service.sync_location(location.id, mode=SyncMode.DELTA)
+        src2 = r2.sources[0]
+        assert provider.seen_start_offsets == [0, 2]
+        assert src2.status == SyncStatus.SUCCESS
+        assert src2.stop_reason == "completed"
+        assert src2.backfill_completed is True
+
+        async with session_factory() as session:
+            saved_ids = list(
+                (
+                    await session.execute(
+                        select(Review.external_review_id).where(
+                            Review.location_source_id == source_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert sorted(saved_ids) == ["tb1", "tb2", "tb3", "tb4", "tb5"]
+            db_source = await session.get(LocationSource, source_id)
+            assert db_source is not None
+            assert db_source.backfill_completed is True
+    finally:
+        await _cleanup_org(session_factory, org_name)

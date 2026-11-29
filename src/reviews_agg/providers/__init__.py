@@ -9,6 +9,7 @@ from reviews_agg.providers.base import (
     ProviderTimeoutError,
     RateLimitError,
     ResolvedLocationUrl,
+    ReviewPage,
     UrlResolutionError,
 )
 from reviews_agg.providers.google import GoogleMapsProvider
@@ -31,6 +32,7 @@ __all__ = [
     "ProviderTimeoutError",
     "RateLimitError",
     "ResolvedLocationUrl",
+    "ReviewPage",
     "TwoGisProvider",
     "UrlResolutionError",
     "YandexMapsProvider",

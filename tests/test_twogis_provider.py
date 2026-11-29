@@ -125,9 +125,7 @@ class TestTwoGisProviderFixturesAndMapping:
         assert edited_with_reply.published_at == datetime(
             2025, 11, 26, 10, 11, 37, 186825, tzinfo=UTC
         )
-        assert edited_with_reply.edited_at == datetime(
-            2025, 11, 27, 0, 11, 29, 901504, tzinfo=UTC
-        )
+        assert edited_with_reply.edited_at == datetime(2025, 11, 27, 0, 11, 29, 901504, tzinfo=UTC)
         assert edited_with_reply.official_reply is not None
         assert edited_with_reply.official_reply.author_name == "All week, столовая"
 
@@ -581,6 +579,191 @@ class TestTwoGisExtendedMetadataAndBranches:
             "70000001055555502",
         ]
         assert candidates[1].external_org_id == "70000001034693054"
-        assert candidates[1].canonical_url == "https://2gis.ru/firm/70000001055555501/82.9122,55.0521"
+        assert (
+            candidates[1].canonical_url == "https://2gis.ru/firm/70000001055555501/82.9122,55.0521"
+        )
         assert candidates[1].rating == Decimal("4.7")
         assert candidates[1].reviews_count == 512
+
+
+class TestTwoGisRetriesAndStreaming:
+    @staticmethod
+    def _raw_review(review_id: str, rating: int, text: str, date_created: str) -> dict[str, object]:
+        return {
+            "id": review_id,
+            "rating": rating,
+            "text": text,
+            "date_created": date_created,
+            "date_edited": None,
+            "user": {"name": "Тест"},
+            "official_answer": None,
+            "photos": [],
+            "media": [],
+        }
+
+    async def test_retry_on_transient_429_then_success(self) -> None:
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            if "/2.0/objects/" in request.url.path:
+                return httpx.Response(
+                    200, json={"rating": 4.8, "ratings_count": 5, "reviews_count": 1}
+                )
+            if "/3.0/branches/" in request.url.path and request.url.path.endswith("/reviews"):
+                calls += 1
+                if calls == 1:
+                    return httpx.Response(429, json={"meta": {"code": 429}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta": {
+                            "code": 200,
+                            "branch_rating": 4.8,
+                            "branch_reviews_count": 1,
+                            "total_count": 1,
+                        },
+                        "reviews": [
+                            self._raw_review("r1", 5, "Отлично", "2026-03-01T12:00:00+03:00")
+                        ],
+                    },
+                )
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(
+                client=client,
+                page_delay_sec=0.0,
+                max_retries=3,
+                retry_wait_sec=0.0,
+            )
+            result = await provider.fetch("123", "https://2gis.ru/firm/123")
+
+        assert calls == 2
+        assert [r.external_review_id for r in result.reviews] == ["r1"]
+        assert result.summary is not None
+        assert result.summary.rating == Decimal("4.8")
+
+    async def test_retry_on_transient_503_then_success(self) -> None:
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            if "/2.0/objects/" in request.url.path:
+                return httpx.Response(
+                    200, json={"rating": 4.5, "ratings_count": 3, "reviews_count": 1}
+                )
+            if "/3.0/branches/" in request.url.path and request.url.path.endswith("/reviews"):
+                calls += 1
+                if calls == 1:
+                    return httpx.Response(503, json={"error": "unavailable"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta": {
+                            "code": 200,
+                            "branch_rating": 4.5,
+                            "branch_reviews_count": 1,
+                            "total_count": 1,
+                        },
+                        "reviews": [
+                            self._raw_review("r2", 4, "Хорошо", "2026-03-01T12:00:00+03:00")
+                        ],
+                    },
+                )
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(
+                client=client,
+                page_delay_sec=0.0,
+                max_retries=3,
+                retry_wait_sec=0.0,
+            )
+            result = await provider.fetch("123", "https://2gis.ru/firm/123")
+
+        assert calls == 2
+        assert [r.external_review_id for r in result.reviews] == ["r2"]
+
+    async def test_rate_limit_exhausted_raises_after_retries(self) -> None:
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            if "/2.0/objects/" in request.url.path:
+                return httpx.Response(404)
+            if "/3.0/branches/" in request.url.path and request.url.path.endswith("/reviews"):
+                calls += 1
+                return httpx.Response(429, json={"meta": {"code": 429}})
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(
+                client=client,
+                page_delay_sec=0.0,
+                max_retries=3,
+                retry_wait_sec=0.0,
+            )
+            with pytest.raises(RateLimitError):
+                await provider.fetch("123", "https://2gis.ru/firm/123")
+
+        assert calls == 3
+
+    async def test_iter_pages_resumes_from_start_offset(self) -> None:
+        seen_offsets: list[str | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "/2.0/objects/" in request.url.path:
+                return httpx.Response(
+                    200, json={"rating": 4.9, "ratings_count": 100, "reviews_count": 51}
+                )
+            if "/3.0/branches/" in request.url.path and request.url.path.endswith("/reviews"):
+                offset_param = request.url.params.get("offset")
+                seen_offsets.append(offset_param)
+                assert offset_param == "50"
+                return httpx.Response(
+                    200,
+                    json={
+                        "meta": {
+                            "code": 200,
+                            "branch_rating": 4.9,
+                            "branch_reviews_count": 51,
+                            "total_count": 51,
+                            "next_link": None,
+                        },
+                        "reviews": [
+                            self._raw_review("r51", 5, "Последний", "2026-02-20T10:00:00+03:00")
+                        ],
+                    },
+                )
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TwoGisProvider(
+                client=client,
+                page_delay_sec=0.0,
+                max_retries=3,
+                retry_wait_sec=0.0,
+            )
+            pages = [
+                page
+                async for page in provider.iter_pages(
+                    "123",
+                    "https://2gis.ru/firm/123",
+                    start_offset=50,
+                )
+            ]
+
+        assert seen_offsets == ["50"]
+        assert len(pages) == 1
+        page = pages[0]
+        assert page.offset == 50
+        assert page.next_offset == 51
+        assert page.has_more is False
+        assert page.summary is not None
+        assert page.summary.rating == Decimal("4.9")
+        assert [r.external_review_id for r in page.reviews] == ["r51"]
