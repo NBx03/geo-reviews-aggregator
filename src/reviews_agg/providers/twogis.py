@@ -400,7 +400,11 @@ class TwoGisProvider(BaseReviewProvider):
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.api_key = api_key or settings.TWOGIS_API_KEY or DEFAULT_TWOGIS_PUBLIC_KEY
-        self.catalog_api_key = catalog_api_key or settings.TWOGIS_CATALOG_API_KEY
+        self.catalog_api_key = (
+            (catalog_api_key or None)
+            if catalog_api_key is not None
+            else settings.TWOGIS_CATALOG_API_KEY
+        )
         self.timeout_sec = (
             timeout_sec if timeout_sec is not None else settings.DEFAULT_REQUEST_TIMEOUT_SEC
         )

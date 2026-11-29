@@ -77,7 +77,13 @@ def _make_raw_review(
 class TestTwoGisProviderFixturesAndMapping:
     """Tests using real saved 2GIS API responses and edge-case payloads."""
 
-    async def test_fetch_real_fixtures_skips_catalog_without_key(self) -> None:
+    async def test_fetch_real_fixtures_skips_catalog_without_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from reviews_agg.config import settings
+
+        monkeypatch.setattr(settings, "TWOGIS_CATALOG_API_KEY", None)
         reviews_payload = _load_fixture("twogis_reviews_sample.json")
         ratings_payload = _load_fixture("twogis_ratings_sample.json")
         catalog_called = False
