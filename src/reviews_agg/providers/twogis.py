@@ -42,7 +42,7 @@ _REVIEWS_FIELDS = (
     "meta.total_count,reviews.hiding_reason,reviews.emojis,reviews.trust_factors"
 )
 _CATALOG_BYID_FIELDS = (
-    "items.point,items.address_name,items.full_address_name,"
+    "items.point,items.address_name,items.full_address_name,items.region_id,"
     "items.org,items.rubrics,items.schedule,items.attribute_groups,items.reviews"
 )
 _CATALOG_BRANCHES_FIELDS = (
@@ -192,11 +192,11 @@ def _parse_emojis(
 
 
 def _extract_average_check(text: str) -> tuple[int | None, str | None]:
-    """Extract numeric average check in RUB and preserve original text.
+    """Extract numeric average check in RUB and preserve normalized text.
 
     For price ranges (e.g. '500–1000 ₽'), returns the integer midpoint.
     """
-    cleaned = text.strip()
+    cleaned = re.sub(r"\s+", " ", text.strip())
     if not cleaned:
         return None, None
 
@@ -283,7 +283,7 @@ def _parse_catalog_item(
             attr_tag = attr.get("tag")
             if not isinstance(attr_name, str) or not attr_name.strip():
                 continue
-            clean_name = attr_name.strip()
+            clean_name = re.sub(r"\s+", " ", attr_name.strip())
             is_avg_price = attr_tag == "food_service_avg_price" or (
                 "средний чек" in clean_name.lower()
             )
@@ -790,20 +790,24 @@ class TwoGisProvider(BaseReviewProvider):
         if not org_id:
             return [self._item_to_branch_candidate(root_item, org_id=None)]
 
+        region_id = root_item.get("region_id")
         candidates: list[BranchCandidate] = []
         seen_ids: set[str] = set()
         page = 1
-        page_size = min(50, limit)
+        # 2GIS Places API v3 restricts page_size to 1..10.
+        page_size = min(10, limit)
 
         while len(candidates) < limit:
             url = "https://catalog.api.2gis.com/3.0/items"
-            params = {
+            params: dict[str, Any] = {
                 "org_id": org_id,
                 "page_size": page_size,
                 "page": page,
                 "fields": _CATALOG_BRANCHES_FIELDS,
                 "key": self.catalog_api_key,
             }
+            if region_id is not None:
+                params["region_id"] = region_id
             try:
                 payload = await self._get_json(client, url, params=params)
             except ProviderError as exc:
