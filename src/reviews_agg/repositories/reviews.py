@@ -185,14 +185,11 @@ async def bulk_upsert_reviews(
             for field in _SIGNIFICANT_REVIEW_FIELDS
         ]
 
-        upsert_stmt = (
-            stmt.on_conflict_do_update(
-                index_elements=["location_source_id", "external_review_id"],
-                set_=update_values,
-                where=or_(*distinct_conditions, Review.is_deleted_at_source.is_(True)),
-            )
-            .returning(text("(xmax = 0) AS is_inserted"))
-        )
+        upsert_stmt = stmt.on_conflict_do_update(
+            index_elements=["location_source_id", "external_review_id"],
+            set_=update_values,
+            where=or_(*distinct_conditions, Review.is_deleted_at_source.is_(True)),
+        ).returning(text("(xmax = 0) AS is_inserted"))
 
         result = await session.execute(upsert_stmt)
         for is_inserted in result.scalars():
@@ -262,11 +259,14 @@ async def list_reviews(
     rating_min: int | None = None,
     rating_max: int | None = None,
     has_reply: bool | None = None,
+    include_deleted: bool = False,
     limit: int = 20,
     offset: int = 0,
 ) -> tuple[list[tuple[Review, ProviderType]], int]:
     """List reviews for a location with optional filters and total count."""
     filters = [LocationSource.location_id == location_id]
+    if not include_deleted:
+        filters.append(Review.is_deleted_at_source.is_(False))
     if provider is not None:
         filters.append(LocationSource.provider == provider)
     if rating_min is not None:
@@ -297,6 +297,78 @@ async def list_reviews(
     rows = (await session.execute(items_stmt)).all()
     items = [(row[0], row[1]) for row in rows]
     return items, total_count
+
+
+async def get_unanswered_negative_reviews(
+    session: AsyncSession,
+    location_id: UUID,
+    *,
+    max_rating: int = 3,
+    limit: int = 5,
+) -> tuple[list[tuple[Review, ProviderType]], int]:
+    """Return active unanswered negative reviews and their total count for a location."""
+    filters = [
+        LocationSource.location_id == location_id,
+        Review.is_deleted_at_source.is_(False),
+        Review.rating <= max_rating,
+        Review.official_reply.is_(None),
+    ]
+    count_stmt = (
+        select(func.count(Review.id))
+        .select_from(Review)
+        .join(LocationSource, Review.location_source_id == LocationSource.id)
+        .where(*filters)
+    )
+    total_count = int((await session.execute(count_stmt)).scalar_one())
+
+    items_stmt = (
+        select(Review, LocationSource.provider)
+        .join(LocationSource, Review.location_source_id == LocationSource.id)
+        .where(*filters)
+        .order_by(Review.published_at.desc().nulls_last(), Review.fetched_at.desc())
+        .limit(limit)
+    )
+    rows = (await session.execute(items_stmt)).all()
+    return [(row[0], row[1]) for row in rows], total_count
+
+
+async def count_unanswered_negative_by_locations(
+    session: AsyncSession,
+    location_ids: Sequence[UUID],
+    *,
+    max_rating: int = 3,
+) -> dict[UUID, int]:
+    """Count active unanswered negative reviews grouped by location_id."""
+    if not location_ids:
+        return {}
+    stmt = (
+        select(LocationSource.location_id, func.count(Review.id))
+        .select_from(Review)
+        .join(LocationSource, Review.location_source_id == LocationSource.id)
+        .where(
+            LocationSource.location_id.in_(list(location_ids)),
+            Review.is_deleted_at_source.is_(False),
+            Review.rating <= max_rating,
+            Review.official_reply.is_(None),
+        )
+        .group_by(LocationSource.location_id)
+    )
+    rows = (await session.execute(stmt)).all()
+    return {row[0]: int(row[1]) for row in rows}
+
+
+async def count_deleted_reviews(session: AsyncSession, location_id: UUID) -> int:
+    """Count reviews marked as deleted at the source platform for a location."""
+    stmt = (
+        select(func.count(Review.id))
+        .select_from(Review)
+        .join(LocationSource, Review.location_source_id == LocationSource.id)
+        .where(
+            LocationSource.location_id == location_id,
+            Review.is_deleted_at_source.is_(True),
+        )
+    )
+    return int((await session.execute(stmt)).scalar_one())
 
 
 async def list_review_history(

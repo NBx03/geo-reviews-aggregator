@@ -18,11 +18,7 @@ async def get_or_create_organization(session: AsyncSession, name: str) -> Organi
     if not clean_name:
         raise ValueError("Organization name must not be empty.")
 
-    stmt = (
-        select(Organization)
-        .where(func.btrim(Organization.name) == clean_name)
-        .limit(1)
-    )
+    stmt = select(Organization).where(func.btrim(Organization.name) == clean_name).limit(1)
     existing = (await session.execute(stmt)).scalar_one_or_none()
     if existing is not None:
         return existing
@@ -119,6 +115,34 @@ async def list_locations(session: AsyncSession) -> list[Location]:
         .order_by(Location.created_at.desc())
     )
     return list((await session.execute(stmt)).scalars().all())
+
+
+async def get_organization_with_locations(
+    session: AsyncSession,
+    org_identifier: str,
+) -> Organization | None:
+    """Load an organization by UUID or case-insensitive name with all locations and sources."""
+    clean = org_identifier.strip()
+    if not clean:
+        return None
+
+    try:
+        org_uuid = UUID(clean)
+    except ValueError:
+        org_uuid = None
+
+    condition = (
+        Organization.id == org_uuid
+        if org_uuid is not None
+        else func.lower(func.btrim(Organization.name)) == clean.lower()
+    )
+    stmt = (
+        select(Organization)
+        .where(condition)
+        .options(selectinload(Organization.locations).selectinload(Location.sources))
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 async def update_location_aggregates(

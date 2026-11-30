@@ -180,3 +180,119 @@ class LocationSyncReport(BaseModel):
     total_reviews_count: int = 0
     warnings: list[GeoWarning] = Field(default_factory=list)
     sources: list[SourceSyncReport] = Field(default_factory=list)
+
+
+class SnapshotDelta(BaseModel):
+    """Delta metrics between the previous and latest snapshots of a source."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    previous_captured_at: datetime | None = None
+    latest_captured_at: datetime | None = None
+    rating_delta: Decimal | None = None
+    ratings_count_delta: int | None = None
+    reviews_count_delta: int | None = None
+    snapshots_total: int = 0
+
+
+class RatingBar(BaseModel):
+    """Single star bucket in a rating distribution histogram."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    stars: int = Field(ge=1, le=5)
+    count: int = 0
+    share_percent: float = 0.0
+
+
+class AttentionReviewItem(BaseModel):
+    """Unanswered negative review requiring business attention."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    provider: ProviderType
+    rating: int = Field(ge=1, le=5)
+    text: str | None = None
+    author_name: str | None = None
+    published_at: datetime | None = None
+
+
+class ReviewHistoryItem(BaseModel):
+    """Recent review mutation or deletion audit entry."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    external_review_id: str
+    provider: ProviderType
+    change_type: str
+    changed_fields: list[str] = Field(default_factory=list)
+    old_rating: int | None = None
+    new_rating: int | None = None
+    recorded_at: datetime
+
+
+class LocationInsights(BaseModel):
+    """Aggregated business insights and operational telemetry for a location."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    organization_name: str
+    location_id: UUID
+    location_name: str
+    address: str | None = None
+    weighted_rating: Decimal | None = None
+    total_ratings_count: int = 0
+    total_reviews_count: int = 0
+    validation_warnings: list[GeoWarning] = Field(default_factory=list)
+    average_check_rub: int | None = None
+    average_check_text: str | None = None
+    rubrics: list[str] = Field(default_factory=list)
+    schedule_summary: str | None = None
+    branch_count_at_source: int | None = None
+    ai_summary: str | None = None
+    rating_distribution: list[RatingBar] = Field(default_factory=list)
+    facts: list[ReviewFact] = Field(default_factory=list)
+    emojis: dict[str, int] = Field(default_factory=dict)
+    dynamics: dict[ProviderType, SnapshotDelta] = Field(default_factory=dict)
+    unanswered_negative_count: int = 0
+    attention_reviews: list[AttentionReviewItem] = Field(default_factory=list)
+    deleted_reviews_count: int = 0
+    recent_history: list[ReviewHistoryItem] = Field(default_factory=list)
+    backfill_status: dict[ProviderType, dict[str, Any]] = Field(default_factory=dict)
+
+
+class BranchComparisonRow(BaseModel):
+    """Single branch row in an organization-wide comparison summary."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    location_id: UUID
+    location_name: str
+    address: str | None = None
+    weighted_rating: Decimal | None = None
+    total_ratings_count: int = 0
+    total_reviews_count: int = 0
+    average_check_rub: int | None = None
+    unanswered_negative_count: int = 0
+    providers: list[ProviderType] = Field(default_factory=list)
+    warnings_count: int = 0
+
+
+class OrganizationSummary(BaseModel):
+    """Network-wide aggregated summary across all branches of an organization."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    organization_id: UUID
+    organization_name: str
+    branches_count: int
+    network_weighted_rating: Decimal | None = None
+    network_total_ratings_count: int = 0
+    network_total_reviews_count: int = 0
+    average_check_min_rub: int | None = None
+    average_check_max_rub: int | None = None
+    total_unanswered_negative_count: int = 0
+    best_branch_name: str | None = None
+    worst_branch_name: str | None = None
+    branches: list[BranchComparisonRow] = Field(default_factory=list)

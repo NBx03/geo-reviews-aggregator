@@ -3,7 +3,7 @@
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reviews_agg.db.models import SourceSnapshot
@@ -64,3 +64,14 @@ async def get_previous_and_latest_snapshots(
     if len(latest_two) == 1:
         return None, latest_two[0]
     return latest_two[1], latest_two[0]
+
+
+async def count_source_snapshots(
+    session: AsyncSession,
+    location_source_id: UUID,
+) -> int:
+    """Count total stored snapshots for a location source."""
+    stmt = select(func.count(SourceSnapshot.id)).where(
+        SourceSnapshot.location_source_id == location_source_id
+    )
+    return int((await session.execute(stmt)).scalar_one())

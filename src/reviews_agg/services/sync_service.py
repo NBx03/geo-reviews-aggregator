@@ -158,9 +158,7 @@ class SyncService:
             follow_redirects=True,
             timeout=settings.DEFAULT_REQUEST_TIMEOUT_SEC,
         ) as client:
-            resolved_urls = await asyncio.gather(
-                *(resolve_url(url, client=client) for url in urls)
-            )
+            resolved_urls = await asyncio.gather(*(resolve_url(url, client=client) for url in urls))
 
         async with self.session_factory() as session:
             async with session.begin():
@@ -877,18 +875,14 @@ class SyncService:
                     None,
                 )
                 if twogis_source is None or not twogis_source.external_place_id:
-                    raise ValueError(
-                        f"Location {location_uuid} does not have a 2GIS source."
-                    )
+                    raise ValueError(f"Location {location_uuid} does not have a 2GIS source.")
                 external_place_id = twogis_source.external_place_id
                 org_name = location.organization.name
                 existing_org_id = location.organization_id
         else:
             resolved = await resolve_url(url_or_location_id)
             if resolved.provider != ProviderType.TWOGIS:
-                raise InvalidUrlError(
-                    "Branch discovery currently supports only 2GIS URLs."
-                )
+                raise InvalidUrlError("Branch discovery currently supports only 2GIS URLs.")
             external_place_id = resolved.external_place_id
 
         provider_impl = self.providers.get(ProviderType.TWOGIS)

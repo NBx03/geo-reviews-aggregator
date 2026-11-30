@@ -6,16 +6,26 @@ import logging
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlparse
 from uuid import UUID
 
+import httpx
 import typer
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.panel import Panel
 from rich.table import Table
+from sqlalchemy import func, select, text
 
 from reviews_agg.config import settings
-from reviews_agg.db.models import ProviderType, SyncMode, SyncStatus
+from reviews_agg.db.models import (
+    Location,
+    Organization,
+    ProviderType,
+    Review,
+    SyncMode,
+    SyncStatus,
+)
 from reviews_agg.db.session import async_session_factory, engine
 from reviews_agg.providers.base import ProviderError
 from reviews_agg.repositories import (
@@ -24,7 +34,7 @@ from reviews_agg.repositories import (
     list_reviews,
     list_sync_runs,
 )
-from reviews_agg.services import SyncService
+from reviews_agg.services import AnalyticsService, SyncService
 
 app = typer.Typer(
     name="reviews-agg",
@@ -243,9 +253,7 @@ def sync_cmd(
             else "-"
         )
         error_str = (
-            f"{src.error_code}: {src.error_message}"
-            if src.error_code or src.error_message
-            else "-"
+            f"{src.error_code}: {src.error_message}" if src.error_code or src.error_message else "-"
         )
         table.add_row(
             src.provider.value,
@@ -272,9 +280,7 @@ def sync_cmd(
     )
 
     if report.warnings:
-        warning_lines = "\n".join(
-            f"- [{w.code}] {w.message}" for w in report.warnings
-        )
+        warning_lines = "\n".join(f"- [{w.code}] {w.message}" for w in report.warnings)
         console.print(
             Panel(
                 warning_lines,
@@ -408,9 +414,7 @@ def history_cmd(
 
     for run, rev_provider in runs:
         err = (
-            f"{run.error_code}: {run.error_message}"
-            if run.error_code or run.error_message
-            else "-"
+            f"{run.error_code}: {run.error_message}" if run.error_code or run.error_message else "-"
         )
         table.add_row(
             run.started_at.strftime("%Y-%m-%d %H:%M:%S"),
@@ -453,3 +457,373 @@ def export_cmd(
         console.print(f"[green]Exported JSON to[/green] {output}")
     else:
         print(serialized)
+
+
+@app.command("doctor")
+def doctor_cmd() -> None:
+    """Run environment, database, configuration, and 2GIS API diagnostics."""
+    parsed_db = urlparse(settings.DATABASE_URL)
+    db_target = f"{parsed_db.hostname or 'localhost'}:{parsed_db.port or 5432}"
+
+    async def _run_checks() -> tuple[list[tuple[str, str, str]], bool]:
+        rows: list[tuple[str, str, str]] = []
+        db_ok = False
+
+        try:
+            async with async_session_factory() as session:
+                await session.execute(text("SELECT 1"))
+                rev = (
+                    await session.execute(text("SELECT version_num FROM alembic_version LIMIT 1"))
+                ).scalar_one_or_none()
+                org_cnt = int(
+                    (await session.execute(select(func.count(Organization.id)))).scalar_one()
+                )
+                loc_cnt = int((await session.execute(select(func.count(Location.id)))).scalar_one())
+                rev_cnt = int((await session.execute(select(func.count(Review.id)))).scalar_one())
+            db_ok = True
+            rows.append(("PostgreSQL", "[green]OK[/green]", f"Connected ({db_target})"))
+            rows.append(
+                (
+                    "Alembic Revision",
+                    "[green]OK[/green]" if rev else "[yellow]WARN[/yellow]",
+                    str(rev or "not initialized"),
+                )
+            )
+            rows.append(
+                (
+                    "Database Records",
+                    "[green]OK[/green]",
+                    f"orgs={org_cnt}, locations={loc_cnt}, reviews={rev_cnt}",
+                )
+            )
+        except Exception as exc:
+            rows.append(("PostgreSQL", "[red]FAIL[/red]", f"{db_target}: {exc}"))
+
+        catalog_status = "configured" if settings.TWOGIS_CATALOG_API_KEY else "not set"
+        rows.append(
+            (
+                "TWOGIS_CATALOG_API_KEY",
+                "[green]OK[/green]" if settings.TWOGIS_CATALOG_API_KEY else "[yellow]WARN[/yellow]",
+                catalog_status,
+            )
+        )
+        rows.append(
+            (
+                "GEO_MISMATCH_THRESHOLD_METERS",
+                "[green]OK[/green]",
+                f"{settings.GEO_MISMATCH_THRESHOLD_METERS:g} m",
+            )
+        )
+
+        try:
+            from reviews_agg.providers import TwoGisProvider
+
+            public_key = TwoGisProvider().api_key
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(
+                    "https://public-api.reviews.2gis.com/2.0/objects/70000001097251498/ratings",
+                    params={"locale": "ru_RU", "key": public_key},
+                )
+            if resp.status_code == 200:
+                rows.append(("2GIS Public Reviews API", "[green]OK[/green]", "HTTP 200"))
+            else:
+                rows.append(
+                    ("2GIS Public Reviews API", "[yellow]WARN[/yellow]", f"HTTP {resp.status_code}")
+                )
+        except Exception as exc:
+            rows.append(("2GIS Public Reviews API", "[yellow]WARN[/yellow]", str(exc)))
+
+        return rows, db_ok
+
+    check_rows, db_ok = _run_async(_run_checks())
+    table = Table(title="Environment Diagnostics")
+    table.add_column("Check", style="cyan")
+    table.add_column("Status")
+    table.add_column("Details")
+    for name, status_text, details in check_rows:
+        table.add_row(name, status_text, details)
+    console.print(table)
+    if not db_ok:
+        raise typer.Exit(code=1)
+
+
+@app.command("discover-branches")
+def discover_branches_cmd(
+    target: Annotated[str, typer.Argument(help="Existing location UUID or 2GIS firm URL.")],
+    add: Annotated[bool, typer.Option("--add", help="Persist missing branches to DB.")] = False,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=50, help="Max branches.")] = 20,
+) -> None:
+    """Discover sibling 2GIS branches of the same organization."""
+    if not settings.TWOGIS_CATALOG_API_KEY:
+        console.print(
+            "[yellow]Hint:[/yellow] TWOGIS_CATALOG_API_KEY is not set in .env; "
+            "branch discovery requires a 2GIS Places API key."
+        )
+
+    async def _op():
+        service = SyncService(async_session_factory)
+        return await service.discover_branches(target, add_missing=add, limit=limit)
+
+    try:
+        org_name, candidates, created = _run_async(_op())
+    except (ValueError, ProviderError) as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Discovered Branches ({org_name or '2GIS'})")
+    table.add_column("Name", style="cyan")
+    table.add_column("Address")
+    table.add_column("Rating", justify="right")
+    table.add_column("Reviews", justify="right")
+    table.add_column("External ID")
+    table.add_column("Coordinates")
+
+    for cand in candidates:
+        coords = (
+            f"{cand.latitude:.5f}, {cand.longitude:.5f}"
+            if cand.latitude is not None and cand.longitude is not None
+            else "-"
+        )
+        table.add_row(
+            cand.name,
+            cand.address or "-",
+            f"{cand.rating:.2f}" if cand.rating is not None else "-",
+            str(cand.reviews_count) if cand.reviews_count is not None else "-",
+            cand.external_place_id,
+            coords,
+        )
+    console.print(table)
+
+    if add:
+        if created:
+            console.print(f"[green]Added {len(created)} new branch(es):[/green]")
+            for loc in created:
+                console.print(f"  - {loc.id} | {loc.name} ({loc.address or '-'})")
+        else:
+            console.print(
+                "[dim]No new branches added (all discovered branches already exist).[/dim]"
+            )
+
+
+@app.command("org-summary")
+def org_summary_cmd(
+    org_name_or_id: Annotated[str, typer.Argument(help="Organization name or UUID.")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON output.")] = False,
+) -> None:
+    """Show aggregated rating and branch comparison across an organization."""
+
+    async def _op():
+        service = AnalyticsService(async_session_factory)
+        return await service.get_organization_summary(org_name_or_id)
+
+    try:
+        summary = _run_async(_op())
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        print(summary.model_dump_json(indent=2))
+        return
+
+    check_range = "-"
+    if summary.average_check_min_rub is not None and summary.average_check_max_rub is not None:
+        if summary.average_check_min_rub == summary.average_check_max_rub:
+            check_range = f"{summary.average_check_min_rub} ₽"
+        else:
+            check_range = f"{summary.average_check_min_rub}–{summary.average_check_max_rub} ₽"
+
+    net_rating = (
+        f"{summary.network_weighted_rating:.2f}"
+        if summary.network_weighted_rating is not None
+        else "N/A"
+    )
+    panel_lines = [
+        f"Network Weighted Rating: {net_rating}",
+        f"Branches: {summary.branches_count}",
+        (
+            f"Total Ratings / Reviews: "
+            f"{summary.network_total_ratings_count} / {summary.network_total_reviews_count}"
+        ),
+        f"Average Check Range: {check_range}",
+        f"Unanswered 1–3★ Reviews: {summary.total_unanswered_negative_count}",
+        f"Best Branch: {summary.best_branch_name or '-'} | "
+        f"Lowest Rated Branch: {summary.worst_branch_name or '-'}",
+    ]
+    console.print(
+        Panel("\n".join(panel_lines), title=f"Organization Summary: {summary.organization_name}")
+    )
+
+    table = Table(title="Branch Comparison")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Branch")
+    table.add_column("Address")
+    table.add_column("Rating", justify="right")
+    table.add_column("Ratings/Reviews", justify="right")
+    table.add_column("Avg Check", justify="right")
+    table.add_column("Unanswered 1-3★", justify="right")
+    table.add_column("Providers")
+    table.add_column("Warnings", justify="right")
+
+    for row in summary.branches:
+        table.add_row(
+            str(row.location_id)[:8],
+            row.location_name,
+            row.address or "-",
+            f"{row.weighted_rating:.2f}" if row.weighted_rating is not None else "-",
+            f"{row.total_ratings_count} / {row.total_reviews_count}",
+            f"{row.average_check_rub} ₽" if row.average_check_rub is not None else "-",
+            str(row.unanswered_negative_count),
+            ", ".join(p.value for p in row.providers) or "-",
+            str(row.warnings_count),
+        )
+    console.print(table)
+
+
+@app.command("insights")
+def insights_cmd(
+    location_id: Annotated[str, typer.Argument(help="Location UUID.")],
+    attention_limit: Annotated[
+        int, typer.Option("--attention-limit", min=1, help="Max unanswered negative reviews.")
+    ] = 5,
+    history_limit: Annotated[
+        int, typer.Option("--history-limit", min=1, help="Max review history entries.")
+    ] = 10,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON output.")] = False,
+) -> None:
+    """Show business insights, rating breakdown, dynamics, and attention reviews for a location."""
+    loc_uuid = _parse_uuid(location_id)
+
+    async def _op():
+        service = AnalyticsService(async_session_factory)
+        return await service.get_location_insights(
+            loc_uuid,
+            attention_limit=attention_limit,
+            history_limit=history_limit,
+        )
+
+    try:
+        insights = _run_async(_op())
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        print(insights.model_dump_json(indent=2))
+        return
+
+    delta_parts: list[str] = []
+    for prov, delta in insights.dynamics.items():
+        if delta.rating_delta is not None or delta.ratings_count_delta is not None:
+            r_diff = f"{delta.rating_delta:+.2f}" if delta.rating_delta is not None else "0.00"
+            c_diff = (
+                f"{delta.ratings_count_delta:+d}" if delta.ratings_count_delta is not None else "0"
+            )
+            delta_parts.append(f"{prov.value}: rating {r_diff}, ratings {c_diff}")
+
+    avg_check = insights.average_check_text or (
+        f"{insights.average_check_rub} ₽" if insights.average_check_rub is not None else "-"
+    )
+    rating_str = (
+        f"{insights.weighted_rating:.2f}" if insights.weighted_rating is not None else "N/A"
+    )
+    if delta_parts:
+        rating_str = f"{rating_str} ({'; '.join(delta_parts)})"
+
+    profile_lines = [
+        f"Organization: {insights.organization_name}",
+        f"Branch: {insights.location_name}",
+        f"Address: {insights.address or '-'}",
+        f"Weighted Rating: {rating_str}",
+        f"Totals: {insights.total_ratings_count} ratings / {insights.total_reviews_count} reviews",
+        f"Average Check: {avg_check} | Schedule: {insights.schedule_summary or '-'}",
+        f"Rubrics: {', '.join(insights.rubrics) or '-'}",
+        f"Network Branches at Source: {insights.branch_count_at_source or '-'}",
+    ]
+    if insights.ai_summary:
+        profile_lines.append(f"AI Summary: {insights.ai_summary}")
+    console.print(Panel("\n".join(profile_lines), title=f"Location Insights ({loc_uuid})"))
+
+    dist_table = Table(title="Rating Distribution (1–5★)")
+    dist_table.add_column("Stars", justify="right")
+    dist_table.add_column("Distribution")
+    dist_table.add_column("Count", justify="right")
+    dist_table.add_column("Share", justify="right")
+    for bar in insights.rating_distribution:
+        bar_len = int(round(bar.share_percent / 5.0)) if bar.count > 0 else 0
+        blocks = "█" * max(1, bar_len) if bar.count > 0 else ""
+        dist_table.add_row(
+            f"{bar.stars}★",
+            blocks,
+            str(bar.count),
+            f"{bar.share_percent:.1f}%",
+        )
+    console.print(dist_table)
+
+    if insights.facts:
+        facts_table = Table(title="Review Topics (Facts)")
+        facts_table.add_column("Topic", style="cyan")
+        facts_table.add_column("Positive", justify="right", style="green")
+        facts_table.add_column("Negative", justify="right", style="red")
+        facts_table.add_column("Total", justify="right")
+        for fact in insights.facts:
+            facts_table.add_row(
+                fact.name,
+                str(fact.positive_count),
+                str(fact.negative_count),
+                str(fact.total_count),
+            )
+        console.print(facts_table)
+
+    if insights.emojis:
+        tags = ", ".join(f"{k}: {v}" for k, v in insights.emojis.items())
+        console.print(Panel(tags, title="Reactions"))
+
+    console.print(
+        f"[bold yellow]Needs Attention:[/bold yellow] "
+        f"{insights.unanswered_negative_count} unanswered 1–3★ review(s)"
+    )
+    if insights.attention_reviews:
+        att_table = Table(title="Top Unanswered Negative Reviews")
+        att_table.add_column("Provider", style="cyan")
+        att_table.add_column("Rating", justify="right")
+        att_table.add_column("Date")
+        att_table.add_column("Author")
+        att_table.add_column("Text")
+        for item in insights.attention_reviews:
+            snippet = (item.text or "-").replace("\n", " ")
+            if len(snippet) > 120:
+                snippet = f"{snippet[:117]}..."
+            att_table.add_row(
+                item.provider.value,
+                f"{item.rating}★",
+                item.published_at.strftime("%Y-%m-%d") if item.published_at else "-",
+                item.author_name or "Аноним",
+                snippet,
+            )
+        console.print(att_table)
+
+    cp_lines = [
+        f"{prov.value}: completed={st.get('completed')}, "
+        f"offset={st.get('offset')}, status={st.get('last_sync_status') or '-'}"
+        for prov, st in insights.backfill_status.items()
+    ]
+    cp_lines.append(f"Deleted at source: {insights.deleted_reviews_count}")
+    console.print(Panel("\n".join(cp_lines), title="Sync Checkpoints & Deletions"))
+
+    if insights.recent_history:
+        hist_table = Table(title="Recent Review History")
+        hist_table.add_column("Recorded At")
+        hist_table.add_column("Provider", style="cyan")
+        hist_table.add_column("Review ID")
+        hist_table.add_column("Change")
+        hist_table.add_column("Fields")
+        for entry in insights.recent_history:
+            hist_table.add_row(
+                entry.recorded_at.strftime("%Y-%m-%d %H:%M"),
+                entry.provider.value,
+                entry.external_review_id,
+                entry.change_type,
+                ", ".join(entry.changed_fields) or "-",
+            )
+        console.print(hist_table)
