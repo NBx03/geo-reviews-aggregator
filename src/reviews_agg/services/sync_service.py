@@ -917,10 +917,15 @@ class SyncService:
                     for candidate in candidates:
                         if candidate.external_place_id in existing_ids:
                             continue
+                        branch_name = (
+                            f"{candidate.name} ({candidate.address})"
+                            if candidate.address and candidate.address not in candidate.name
+                            else candidate.name
+                        )
                         loc = await create_location(
                             session,
                             target_org_id,
-                            candidate.name,
+                            branch_name,
                             address=candidate.address,
                         )
                         src = await upsert_location_source(

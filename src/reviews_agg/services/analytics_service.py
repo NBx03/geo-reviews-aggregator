@@ -49,6 +49,12 @@ def _extract_average_check_rub(sources: list[LocationSource]) -> int | None:
     return None
 
 
+def _format_branch_label(row: BranchComparisonRow) -> str:
+    if row.address and row.address not in row.location_name:
+        return f"{row.location_name} ({row.address})"
+    return row.location_name
+
+
 class AnalyticsService:
     """Read-only analytical aggregations for single locations and multi-branch networks."""
 
@@ -287,13 +293,13 @@ class AnalyticsService:
                     rated_branches,
                     key=lambda r: (r.weighted_rating or Decimal("0"), r.total_ratings_count),
                 )
-                best_branch_name = best_row.location_name
+                best_branch_name = _format_branch_label(best_row)
                 if len(rated_branches) >= 2:
                     worst_row = min(
                         rated_branches,
                         key=lambda r: (r.weighted_rating or Decimal("0"), -r.total_ratings_count),
                     )
-                    worst_branch_name = worst_row.location_name
+                    worst_branch_name = _format_branch_label(worst_row)
 
             return OrganizationSummary(
                 organization_id=org.id,
