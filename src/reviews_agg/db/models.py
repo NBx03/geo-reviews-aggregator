@@ -221,6 +221,7 @@ class LocationSource(Base):
         server_default=sa_text("false"),
         nullable=False,
     )
+    backfill_cursor: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

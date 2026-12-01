@@ -25,12 +25,16 @@ class Settings(BaseSettings):
     CAPTCHA_SOLVER_API_KEY: str | None = None
     PLAYWRIGHT_HEADLESS: bool = True
     GOOGLE_MAPS_LOCALE: str = "ru"
+    GOOGLE_PLAYWRIGHT_PROFILE_DIR: str = ".playwright_profile/google"
+    GOOGLE_USE_PERSISTENT_PROFILE: bool = True
+    GOOGLE_PLAYWRIGHT_CHANNEL: str | None = None
     LOG_LEVEL: str = "INFO"
 
     @field_validator(
         "TWOGIS_API_KEY",
         "TWOGIS_CATALOG_API_KEY",
         "CAPTCHA_SOLVER_API_KEY",
+        "GOOGLE_PLAYWRIGHT_CHANNEL",
         mode="before",
     )
     @classmethod

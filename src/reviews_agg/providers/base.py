@@ -77,6 +77,8 @@ class ReviewPage(BaseModel):
     has_more: bool
     summary: NormalizedSummary | None = None
     reached_since_cutoff: bool = False
+    next_cursor: str | None = None
+    limited_view: bool = False
 
 
 class BaseReviewProvider(ABC):
@@ -102,6 +104,7 @@ class BaseReviewProvider(ABC):
         canonical_url: str,
         *,
         start_offset: int = 0,
+        start_cursor: str | None = None,
         since_dt: datetime | None = None,
         max_reviews: int | None = None,
     ) -> AsyncIterator[ReviewPage]:

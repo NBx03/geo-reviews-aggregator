@@ -2,15 +2,21 @@
 
 import json
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 import pytest
 
 from reviews_agg.providers.base import ProviderParseError
 from reviews_agg.providers.google import (
+    aggregate_review_insights,
+    build_qv9egd_replay_body,
     finalize_reviews,
+    has_saved_auth_session,
     parse_listugcposts_payload,
+    parse_preview_place_payload,
     strip_xssi_prefix,
 )
 
@@ -230,3 +236,158 @@ class TestGoogleSyntheticEdgeCases:
 
         limited = finalize_reviews(parsed, max_reviews=1)
         assert [r.external_review_id for r in limited] == ["r1"]
+
+
+class TestGoogleRichMetadataAndReplay:
+    """Offline tests for preview/place, Guided Dining sub-ratings, auto-translation, and replay."""
+
+    def test_parse_preview_place_payload(self) -> None:
+        place_block: list[Any] = [None] * 180
+        rating_meta: list[Any] = [None] * 9
+        rating_meta[7] = 3.4
+        rating_meta[8] = 22
+        place_block[4] = rating_meta
+        place_block[11] = "Восток Суши"
+        place_block[13] = ["Суши", "Доставка готовой еды"]
+        place_block[18] = "Восток Суши, ул. Никитина, 62, Новосибирск"
+        hist_block: list[Any] = [None] * 4
+        hist_block[3] = [8, 0, 1, 1, 12]
+        place_block[175] = hist_block
+
+        root: list[Any] = [None] * 7
+        root[6] = place_block
+        raw = ")]}'\n" + json.dumps(root, ensure_ascii=False)
+
+        parsed = parse_preview_place_payload(raw)
+        assert parsed["name"] == "Восток Суши"
+        assert parsed["rubrics"] == ["Суши", "Доставка готовой еды"]
+        assert parsed["parsed_address"] == "Восток Суши, ул. Никитина, 62, Новосибирск"
+        assert parsed["rating"] == Decimal("3.4")
+        assert parsed["ratings_count"] == 22
+        assert parsed["rating_breakdown"] == {"1": 8, "2": 0, "3": 1, "4": 1, "5": 12}
+
+    def test_guided_dining_subratings_price_visit_details_and_aggregation(self) -> None:
+        def _aspect_entry(tag: str, label: str, score: int) -> list[Any]:
+            arr: list[Any] = [None] * 12
+            arr[0] = [tag]
+            arr[5] = label
+            arr[11] = [score]
+            return arr
+
+        def _choice_entry(tag: str, label: str, value: str) -> list[Any]:
+            arr: list[Any] = [None] * 6
+            arr[0] = [tag]
+            arr[2] = [[[[tag], value]], 1]
+            arr[5] = label
+            return arr
+
+        rev1 = _make_synthetic_google_review("gd-1", rating=5, text="Отлично")
+        while len(rev1[0][2]) <= 6:
+            rev1[0][2].append(None)
+        rev1[0][2][6] = [
+            _aspect_entry("GUIDED_DINING_FOOD_ASPECT", "Еда", 5),
+            _aspect_entry("GUIDED_DINING_SERVICE_ASPECT", "Сервис", 4),
+            _aspect_entry("GUIDED_DINING_ATMOSPHERE_ASPECT", "Атмосфера", 5),
+            _choice_entry(
+                "GUIDED_DINING_PRICE_RANGE", "Цена на человека", "1\xa0000–2\xa0000\xa0₽"
+            ),
+            _choice_entry("GUIDED_DINING_MEAL_TYPE", "Время посещения", "Ужин"),
+        ]
+
+        rev2 = _make_synthetic_google_review("gd-2", rating=4, text="Хорошо")
+        while len(rev2[0][2]) <= 6:
+            rev2[0][2].append(None)
+        rev2[0][2][6] = [
+            _aspect_entry("GUIDED_DINING_FOOD_ASPECT", "Еда", 4),
+            _choice_entry("GUIDED_DINING_PRICE_RANGE", "Цена на человека", "4\xa0000\xa0₽+"),
+        ]
+
+        payload = json.dumps([None, None, [rev1, rev2]], ensure_ascii=False)
+        reviews, _ = parse_listugcposts_payload(payload)
+
+        details1 = reviews[0].raw_payload["extracted_details"]
+        assert details1["sub_ratings"] == {"Еда": 5, "Сервис": 4, "Атмосфера": 5}
+        assert details1["price_per_person"] == "1\xa0000–2\xa0000\xa0₽"
+        assert details1["visit_details"] == {"Время посещения": "Ужин"}
+
+        avg_check, avg_text, sub_avgs = aggregate_review_insights(reviews)
+        # Prices are 1500 and 4000 -> median is 2750
+        assert avg_check == 2750
+        assert avg_text == "~2750 ₽ (по 2 отзывам)"
+        assert sub_avgs == {"Еда": 4.5, "Сервис": 4.0, "Атмосфера": 5.0}
+
+    def test_auto_translated_review_and_grass_cs_photo(self) -> None:
+        rev = _make_synthetic_google_review("tr-1", rating=4, text=None)
+        content = rev[0][2]
+        while len(content) <= 15:
+            content.append(None)
+        content[14] = ["it", "ru", "итальянский", "русский", True]
+        content[15] = [
+            ["Pizza buona, una normale slice americana.", None, [0, 41]],
+            ["Хорошая пицца, обычный американский кусок.", None, [0, 42]],
+        ]
+        photo_entry = [
+            "CIHM0ogKEICAgID_sample",
+            [
+                "CIHM0ogKEICAgID_sample",
+                10,
+                12,
+                None,
+                None,
+                None,
+                ["https://lh3.googleusercontent.com/grass-cs/AABkmLtest=k-no", None, [3024, 4032]],
+            ],
+        ]
+        content[2] = [photo_entry]
+
+        reviews, _ = parse_listugcposts_payload(json.dumps([None, None, [rev]], ensure_ascii=False))
+        parsed = reviews[0]
+        assert parsed.text == "Хорошая пицца, обычный американский кусок."
+        assert len(parsed.photos) == 1
+        assert parsed.photos[0].url == "https://lh3.googleusercontent.com/grass-cs/AABkmLtest=k-no"
+        details = parsed.raw_payload["extracted_details"]
+        assert details["original_language"] == "it"
+        assert details["translated_language"] == "ru"
+        assert details["is_translated"] is True
+        assert details["original_text"] == "Pizza buona, una normale slice americana."
+        assert details["translated_text"] == "Хорошая пицца, обычный американский кусок."
+
+    def test_build_qv9egd_replay_body_rewrites_pagination_and_sort(self) -> None:
+        from urllib.parse import urlencode
+
+        inner_payload = json.dumps(
+            [
+                [["0x42dfe6053ac00eed:0xdc1b695ea2566660"], None, None],
+                [10, ""],
+                None,
+                [1],
+            ]
+        )
+        template_body = urlencode(
+            {
+                "f.req": json.dumps([[["qv9Egd", inner_payload, None, "generic"]]]),
+                "at": "AF123_TOKEN",
+            }
+        )
+
+        rewritten = build_qv9egd_replay_body(
+            template_body,
+            page_size=20,
+            cursor="TOKEN_PAGE_2",
+            sort_code=2,
+        )
+        assert rewritten is not None
+        qs = parse_qs(rewritten)
+        assert qs["at"] == ["AF123_TOKEN"]
+        outer = json.loads(qs["f.req"][0])
+        modified_inner = json.loads(outer[0][0][1])
+        assert modified_inner[1] == [20, "TOKEN_PAGE_2"]
+        assert modified_inner[-1] == [2]
+        assert build_qv9egd_replay_body("invalid=1") is None
+
+    def test_has_saved_auth_session_checks_cookies(self, tmp_path: Path) -> None:
+        assert has_saved_auth_session(tmp_path) is False
+        cookie_file = tmp_path / "Default" / "Network" / "Cookies"
+        cookie_file.parent.mkdir(parents=True, exist_ok=True)
+        cookie_file.write_bytes(b"sqlite")
+        assert has_saved_auth_session(tmp_path) is True

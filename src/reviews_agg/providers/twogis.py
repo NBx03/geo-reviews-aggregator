@@ -643,6 +643,7 @@ class TwoGisProvider(BaseReviewProvider):
         canonical_url: str,
         *,
         start_offset: int = 0,
+        start_cursor: str | None = None,
         since_dt: datetime | None = None,
         max_reviews: int | None = None,
     ) -> AsyncIterator[ReviewPage]:

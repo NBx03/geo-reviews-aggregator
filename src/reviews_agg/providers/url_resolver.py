@@ -1,7 +1,7 @@
 """URL validation, short-link expansion, and canonical parser for map providers."""
 
 import re
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 import httpx
 
@@ -28,7 +28,40 @@ _GOOGLE_COORDS_RE = re.compile(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)")
 _GOOGLE_CHIJ_PARAM_RE = re.compile(r"^(ChIJ[A-Za-z0-9_-]+)$")
 _GOOGLE_CHIJ_DATA_RE = re.compile(r"!19s(ChIJ[A-Za-z0-9_-]+)")
 _GOOGLE_FTID_RE = re.compile(r"!1s(0x[0-9a-fA-F]+:0x[0-9a-fA-F]+)")
+_GOOGLE_EXACT_FTID_RE = re.compile(r"^0x[0-9a-fA-F]+:(0x[0-9a-fA-F]+)$")
 _NUMERIC_ID_RE = re.compile(r"^(\d+)$")
+
+
+def ftid_to_cid(ftid: str) -> str | None:
+    """Convert a Google Maps ftid ('0xpart1:0xpart2') into exact 64-bit decimal CID."""
+    match = _GOOGLE_EXACT_FTID_RE.match(ftid.strip())
+    if not match:
+        return None
+    return str(int(match.group(1), 16))
+
+
+def build_google_place_url(
+    external_place_id: str,
+    canonical_url: str,
+    *,
+    locale: str = "ru",
+    gl: str = "ru",
+) -> str:
+    """Build a direct Google Maps place URL preferring exact 64-bit CID with hl/gl params."""
+    clean_id = external_place_id.strip()
+    cid = ftid_to_cid(clean_id)
+    if cid is not None:
+        return f"https://www.google.com/maps?cid={cid}&hl={locale}&gl={gl}"
+    if clean_id.startswith("cid:") and clean_id[4:].isdigit():
+        return f"https://www.google.com/maps?cid={clean_id[4:]}&hl={locale}&gl={gl}"
+
+    parsed = urlparse(canonical_url)
+    params = [
+        (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k not in {"hl", "gl"}
+    ]
+    params.extend([("hl", locale), ("gl", gl)])
+    return urlunparse(parsed._replace(query=urlencode(params)))
+
 
 _YANDEX_HOSTS = frozenset({"yandex.ru", "yandex.com", "yandex.by", "yandex.kz"})
 _YANDEX_ORG_RE = re.compile(r"/org/(?:[^/]+/)?(\d+)")
@@ -111,9 +144,7 @@ def _parse_2gis(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
     unquoted_path = unquote(parsed.path)
     match = _TWOGIS_FIRM_RE.search(unquoted_path)
     if not match:
-        raise InvalidUrlError(
-            f"Could not extract 2GIS firm ID from URL: {canonical_url!r}"
-        )
+        raise InvalidUrlError(f"Could not extract 2GIS firm ID from URL: {canonical_url!r}")
 
     latitude: float | None = None
     longitude: float | None = None
@@ -159,13 +190,11 @@ def _parse_google(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
         for candidate in query_params.get("cid", []):
             cid_match = _NUMERIC_ID_RE.match(candidate)
             if cid_match:
-                place_id = cid_match.group(1)
+                place_id = f"cid:{cid_match.group(1)}"
                 break
 
     if place_id is None:
-        raise InvalidUrlError(
-            f"Could not extract Google Maps place ID from URL: {canonical_url!r}"
-        )
+        raise InvalidUrlError(f"Could not extract Google Maps place ID from URL: {canonical_url!r}")
 
     latitude: float | None = None
     longitude: float | None = None

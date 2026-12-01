@@ -5,7 +5,13 @@ import pytest
 
 from reviews_agg.db.models import ProviderType
 from reviews_agg.providers.base import InvalidUrlError, UrlResolutionError
-from reviews_agg.providers.url_resolver import is_short_url, parse_canonical_url, resolve_url
+from reviews_agg.providers.url_resolver import (
+    build_google_place_url,
+    ftid_to_cid,
+    is_short_url,
+    parse_canonical_url,
+    resolve_url,
+)
 
 
 class TestParseCanonicalUrl:
@@ -59,9 +65,48 @@ class TestParseCanonicalUrl:
         resolved = parse_canonical_url(url)
 
         assert resolved.provider == ProviderType.GOOGLE
-        assert resolved.external_place_id == "123456789012345"
+        assert resolved.external_place_id == "cid:123456789012345"
         assert resolved.latitude is None
         assert resolved.longitude is None
+
+    def test_google_direct_cid_url_parsed_without_place_path(self) -> None:
+        url = "https://www.google.com/maps?cid=15860386367886747232"
+        resolved = parse_canonical_url(url)
+
+        assert resolved.provider == ProviderType.GOOGLE
+        assert resolved.external_place_id == "cid:15860386367886747232"
+
+    def test_ftid_to_cid_preserves_64bit_precision(self) -> None:
+        assert ftid_to_cid("0x42dfe6053ac00eed:0xdc1b695ea2566660") == "15860386367886747232"
+        assert ftid_to_cid("ChIJ7Q7AOgXm30IRYGZWol5pG9w") is None
+        assert ftid_to_cid("invalid") is None
+
+    def test_build_google_place_url_uses_cid_and_locale_params(self) -> None:
+        ftid_url = build_google_place_url(
+            "0x42dfe6053ac00eed:0xdc1b695ea2566660",
+            "https://www.google.com/maps/place/Old",
+            locale="ru",
+            gl="ru",
+        )
+        assert ftid_url == "https://www.google.com/maps?cid=15860386367886747232&hl=ru&gl=ru"
+
+        cid_url = build_google_place_url(
+            "cid:15860386367886747232",
+            "https://www.google.com/maps?cid=15860386367886747232",
+            locale="en",
+            gl="us",
+        )
+        assert cid_url == "https://www.google.com/maps?cid=15860386367886747232&hl=en&gl=us"
+
+        chij_url = build_google_place_url(
+            "ChIJN1t_tDeuEmsRUsoyG83frY4",
+            "https://www.google.com/maps/search/?api=1&query=Coffee&query_place_id=ChIJN1t_tDeuEmsRUsoyG83frY4&hl=en",
+            locale="ru",
+            gl="ru",
+        )
+        assert "hl=ru" in chij_url
+        assert "gl=ru" in chij_url
+        assert "query_place_id=ChIJN1t_tDeuEmsRUsoyG83frY4" in chij_url
 
     def test_google_chij_query_place_id_has_highest_priority(self) -> None:
         url = (

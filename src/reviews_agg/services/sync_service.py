@@ -364,10 +364,12 @@ class SyncService:
     ) -> SourceSyncReport:
         if mode == SyncMode.FULL:
             start_offset = 0
+            start_cursor: str | None = None
             effective_since_dt: datetime | None = None
             is_backfill_run = True
         elif source.backfill_completed:
             start_offset = 0
+            start_cursor = None
             is_backfill_run = False
             async with self.session_factory() as read_session:
                 latest_ts = await get_latest_review_timestamp(read_session, source.id)
@@ -378,6 +380,7 @@ class SyncService:
             )
         else:
             start_offset = source.backfill_offset
+            start_cursor = source.backfill_cursor
             effective_since_dt = None
             is_backfill_run = True
 
@@ -389,14 +392,17 @@ class SyncService:
         latest_summary: NormalizedSummary | None = None
         last_has_more = False
         last_next_offset = start_offset
+        last_next_cursor: str | None = start_cursor
         reached_since_cutoff = False
         timed_out_budget = False
+        limited_view_hit = False
 
         try:
             async for page in provider_impl.iter_pages(
                 source.external_place_id or "",
                 source.canonical_url or source.raw_url,
                 start_offset=start_offset,
+                start_cursor=start_cursor,
                 since_dt=effective_since_dt,
                 max_reviews=max_reviews,
             ):
@@ -417,6 +423,7 @@ class SyncService:
 
                         if is_backfill_run and page.has_more:
                             db_source.backfill_offset = page.next_offset
+                            db_source.backfill_cursor = page.next_cursor
                             db_source.backfill_completed = False
 
                 total_fetched += len(page.reviews)
@@ -426,7 +433,9 @@ class SyncService:
                 seen_external_ids.update(rev.external_review_id for rev in page.reviews)
                 last_has_more = page.has_more
                 last_next_offset = page.next_offset
+                last_next_cursor = page.next_cursor
                 reached_since_cutoff = reached_since_cutoff or page.reached_since_cutoff
+                limited_view_hit = limited_view_hit or page.limited_view
 
                 if (
                     time_budget_sec is not None
@@ -436,30 +445,49 @@ class SyncService:
                     timed_out_budget = True
                     break
 
-            if timed_out_budget:
+            error_code: str | None = None
+            error_message: str | None = None
+
+            if limited_view_hit:
+                status = SyncStatus.PARTIAL
+                stop_reason = "limited_view_sign_in_required"
+                error_code = "LIMITED_VIEW"
+                error_message = (
+                    "Google Maps Limited View active: sign in via 'reviews-agg auth google' "
+                    "for full review history"
+                )
+                final_backfill_completed = False
+                final_backfill_offset = source.backfill_offset
+                final_backfill_cursor = source.backfill_cursor
+            elif timed_out_budget:
                 status = SyncStatus.PARTIAL
                 stop_reason = "time_budget_exceeded"
                 final_backfill_completed = False
                 final_backfill_offset = last_next_offset
+                final_backfill_cursor = last_next_cursor
             elif reached_since_cutoff:
                 status = SyncStatus.SUCCESS
                 stop_reason = "delta_cutoff"
                 final_backfill_completed = source.backfill_completed
                 final_backfill_offset = source.backfill_offset
+                final_backfill_cursor = source.backfill_cursor
             elif max_reviews is not None and last_has_more:
                 status = SyncStatus.SUCCESS
                 stop_reason = "max_reviews"
                 if is_backfill_run:
                     final_backfill_completed = False
                     final_backfill_offset = last_next_offset
+                    final_backfill_cursor = last_next_cursor
                 else:
                     final_backfill_completed = source.backfill_completed
                     final_backfill_offset = source.backfill_offset
+                    final_backfill_cursor = source.backfill_cursor
             else:
                 status = SyncStatus.SUCCESS
                 stop_reason = "completed"
                 final_backfill_completed = True
                 final_backfill_offset = 0
+                final_backfill_cursor = None
 
             deleted_count = 0
             duration_ms = int((time.perf_counter() - t0) * 1000)
@@ -470,7 +498,11 @@ class SyncService:
                     if db_source is None:
                         raise ValueError(f"LocationSource {source.id} was not found.")
 
-                    if mode == SyncMode.FULL and stop_reason == "completed":
+                    if (
+                        mode == SyncMode.FULL
+                        and stop_reason == "completed"
+                        and not limited_view_hit
+                    ):
                         deleted_count = await mark_missing_reviews_deleted(
                             session,
                             source.id,
@@ -484,9 +516,10 @@ class SyncService:
 
                     db_source.backfill_completed = final_backfill_completed
                     db_source.backfill_offset = final_backfill_offset
+                    db_source.backfill_cursor = final_backfill_cursor
                     db_source.last_sync_status = status
                     db_source.last_synced_at = datetime.now(UTC)
-                    db_source.last_error = None
+                    db_source.last_error = error_message
 
                     sync_run = await create_sync_run(
                         session,
@@ -499,6 +532,8 @@ class SyncService:
                         deleted_count=deleted_count,
                         pages_processed=pages_processed,
                         stop_reason=stop_reason,
+                        error_code=error_code,
+                        error_message=error_message,
                         duration_ms=duration_ms,
                         started_at=started_at,
                         finished_at=datetime.now(UTC),
@@ -536,6 +571,8 @@ class SyncService:
                 backfill_offset=final_backfill_offset,
                 stop_reason=stop_reason,
                 duration_ms=duration_ms,
+                error_code=error_code,
+                error_message=error_message,
             )
 
         except Exception as exc:
@@ -635,6 +672,7 @@ class SyncService:
                     db_source.reviews_count = resolved_reviews_count
                     db_source.backfill_completed = True
                     db_source.backfill_offset = 0
+                    db_source.backfill_cursor = None
                     db_source.last_sync_status = SyncStatus.SUCCESS
                     db_source.last_synced_at = datetime.now(UTC)
                     db_source.last_error = None

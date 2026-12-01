@@ -1,15 +1,21 @@
-"""Google Maps reviews provider using Playwright and RPC response interception."""
+"""Google Maps reviews provider using Playwright, persistent profiles, and RPC replay."""
 
 import asyncio
 import contextlib
 import json
+import logging
 import re
+import statistics
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode
 
 from pydantic import ValidationError
+from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_none
 
 from reviews_agg.config import settings
 from reviews_agg.db.models import ProviderType
@@ -19,25 +25,57 @@ from reviews_agg.providers.base import (
     InvalidUrlError,
     ProviderParseError,
     ProviderTimeoutError,
+    ReviewPage,
 )
-from reviews_agg.providers.url_resolver import DEFAULT_USER_AGENT, parse_canonical_url
+from reviews_agg.providers.url_resolver import (
+    DEFAULT_USER_AGENT,
+    build_google_place_url,
+    parse_canonical_url,
+)
 from reviews_agg.schemas.domain import (
     AuthorMeta,
     NormalizedReview,
     NormalizedSummary,
     OfficialReply,
     ProviderFetchResult,
+    ReviewFact,
     ReviewPhoto,
+    SourceMetadata,
 )
+
+logger = logging.getLogger(__name__)
 
 _XSSI_PREFIX_RE = re.compile(r"^\)\]\}'\s*")
 _RATING_NUMBER_RE = re.compile(r"(\d+[.,]\d+|\d+)")
 _INT_DIGITS_RE = re.compile(r"(\d[\d\s\u00a0]*)")
+_BREAKDOWN_STAR_RE = re.compile(r"([1-5])[^,\d]*,\s*([\d\s\u00a0]+)")
+
+_ASPECT_TAGS = frozenset(
+    {
+        "GUIDED_DINING_FOOD_ASPECT",
+        "GUIDED_DINING_SERVICE_ASPECT",
+        "GUIDED_DINING_ATMOSPHERE_ASPECT",
+    }
+)
+
+
+@dataclass(slots=True)
+class _CapturedRpcTemplate:
+    url: str
+    post_data: str
 
 
 def strip_xssi_prefix(raw_text: str) -> str:
     """Remove Google's leading `)]}'` anti-XSSI prefix from an RPC response."""
     return _XSSI_PREFIX_RE.sub("", raw_text.lstrip())
+
+
+def has_saved_auth_session(profile_dir: Path | str) -> bool:
+    """Check whether a Chromium persistent profile directory already contains saved cookies."""
+    base = Path(profile_dir)
+    return (base / "Default" / "Network" / "Cookies").is_file() or (
+        base / "Default" / "Cookies"
+    ).is_file()
 
 
 def _get_nested(data: Any, *path: int | str, default: Any = None) -> Any:
@@ -81,13 +119,62 @@ def _us_to_datetime(value: Any) -> datetime | None:
     return datetime.fromtimestamp(microseconds / 1_000_000, tz=UTC)
 
 
+def parse_preview_place_payload(raw_text: str) -> dict[str, Any]:
+    """Parse `/maps/preview/place` response into summary metadata and 1..5★ histogram."""
+    cleaned = strip_xssi_prefix(raw_text)
+    if not cleaned:
+        raise ProviderParseError("Empty Google Maps preview/place response.")
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ProviderParseError(f"Malformed Google Maps preview/place JSON: {exc}") from exc
+
+    if not isinstance(parsed, list):
+        raise ProviderParseError("Expected list at root of Google Maps preview/place response.")
+
+    place = parsed[6] if len(parsed) > 6 and isinstance(parsed[6], list) else None
+    if place is None:
+        return {}
+
+    name = _clean_str(_get_nested(place, 11))
+    raw_rubrics = _get_nested(place, 13)
+    rubrics = (
+        [item.strip() for item in raw_rubrics if isinstance(item, str) and item.strip()]
+        if isinstance(raw_rubrics, list)
+        else []
+    )
+    parsed_address = _clean_str(_get_nested(place, 18))
+
+    rating: Decimal | None = None
+    raw_rating = _get_nested(place, 4, 7)
+    if isinstance(raw_rating, (int, float)) and not isinstance(raw_rating, bool):
+        rating = Decimal(str(raw_rating))
+
+    ratings_count = _to_int(_get_nested(place, 4, 8))
+
+    rating_breakdown: dict[str, int] = {}
+    hist = _get_nested(place, 175, 3)
+    if isinstance(hist, list) and len(hist) == 5:
+        converted = [_to_int(val) for val in hist]
+        if all(val is not None for val in converted):
+            rating_breakdown = {str(idx + 1): int(converted[idx] or 0) for idx in range(5)}
+
+    return {
+        "name": name,
+        "rubrics": rubrics,
+        "parsed_address": parsed_address,
+        "rating": rating,
+        "ratings_count": ratings_count,
+        "rating_breakdown": rating_breakdown,
+    }
+
+
 def _extract_root_arrays(raw_text: str) -> list[list[Any]]:
     """Parse either a raw listugcposts array or a batchexecute qv9Egd envelope."""
     cleaned = strip_xssi_prefix(raw_text)
     if not cleaned:
         raise ProviderParseError("Empty Google Maps reviews RPC response.")
 
-    # Direct listugcposts JSON array
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError:
@@ -98,7 +185,6 @@ def _extract_root_arrays(raw_text: str) -> list[list[Any]]:
             return _extract_from_batchexecute_chunk(parsed)
         return [parsed]
 
-    # Length-prefixed batchexecute chunks: <len>\n<json_array>\n...
     roots: list[list[Any]] = []
     for line in cleaned.splitlines():
         candidate = line.strip()
@@ -135,13 +221,72 @@ def _extract_from_batchexecute_chunk(chunk: list[Any]) -> list[list[Any]]:
     return roots
 
 
-def _parse_single_review(item: Any) -> NormalizedReview:
-    # Each entry in root[2] is typically a 1-element list wrapping the review array.
-    raw = (
-        item[0]
-        if isinstance(item, list) and item and isinstance(item[0], list)
-        else item
+def _extract_guided_dining_details(
+    raw: list[Any],
+) -> tuple[dict[str, int], str | None, dict[str, str]]:
+    """Extract sub-ratings, price per person, and visit details from r[2][6]."""
+    sub_ratings: dict[str, int] = {}
+    price_per_person: str | None = None
+    visit_details: dict[str, str] = {}
+
+    entries = _get_nested(raw, 2, 6)
+    if not isinstance(entries, list):
+        return sub_ratings, price_per_person, visit_details
+
+    for entry in entries:
+        if not isinstance(entry, list):
+            continue
+        tag = _clean_str(_get_nested(entry, 0, 0))
+        label = _clean_str(_get_nested(entry, 5)) or _clean_str(_get_nested(entry, 1))
+
+        if tag in _ASPECT_TAGS:
+            score = _to_int(_get_nested(entry, 11, 0))
+            if label and score is not None and 1 <= score <= 5:
+                sub_ratings[label] = score
+            continue
+
+        value = _clean_str(_get_nested(entry, 2, 0, 0, 1))
+        if tag == "GUIDED_DINING_PRICE_RANGE":
+            if value:
+                price_per_person = value
+        elif value:
+            visit_details[label or tag or "detail"] = value
+
+    return sub_ratings, price_per_person, visit_details
+
+
+def _extract_language_and_texts(raw: list[Any]) -> dict[str, Any]:
+    """Extract original/translated languages and texts from r[2][14] and r[2][15]."""
+    lang_block = _get_nested(raw, 2, 14)
+    text_block = _get_nested(raw, 2, 15)
+
+    original_language = _clean_str(_get_nested(lang_block, 0))
+    translated_language: str | None = None
+    is_translated = False
+    original_text = _clean_str(_get_nested(text_block, 0, 0))
+    translated_text: str | None = None
+
+    has_translated_flag = (
+        isinstance(lang_block, list) and len(lang_block) >= 5 and lang_block[4] is True
     )
+    second_text = _clean_str(_get_nested(text_block, 1, 0))
+
+    if has_translated_flag or second_text:
+        is_translated = True
+        translated_language = _clean_str(_get_nested(lang_block, 1))
+        translated_text = second_text
+
+    return {
+        "original_language": original_language,
+        "translated_language": translated_language,
+        "is_translated": is_translated,
+        "original_text": original_text,
+        "translated_text": translated_text,
+    }
+
+
+def _parse_single_review(item: Any) -> NormalizedReview:
+    raw = item[0] if isinstance(item, list) and item and isinstance(item[0], list) else item
     if not isinstance(raw, list):
         raise ProviderParseError("Google review item is not a JSON array.")
 
@@ -160,7 +305,10 @@ def _parse_single_review(item: Any) -> NormalizedReview:
     if edited_at is not None and published_at is not None and edited_at == published_at:
         edited_at = None
 
-    text = _clean_str(_get_nested(raw, 2, 15, 0, 0))
+    lang_info = _extract_language_and_texts(raw)
+    text = lang_info["translated_text"] or lang_info["original_text"]
+
+    sub_ratings, price_per_person, visit_details = _extract_guided_dining_details(raw)
 
     author_block = _get_nested(raw, 1, 4, 5)
     author_name = _clean_str(_get_nested(author_block, 0))
@@ -228,6 +376,13 @@ def _parse_single_review(item: Any) -> NormalizedReview:
                 author_name=reply_author,
             )
 
+    extracted_details = {
+        "sub_ratings": sub_ratings,
+        "price_per_person": price_per_person,
+        "visit_details": visit_details,
+        **lang_info,
+    }
+
     try:
         return NormalizedReview(
             external_review_id=external_review_id,
@@ -240,7 +395,7 @@ def _parse_single_review(item: Any) -> NormalizedReview:
             author_meta=author_meta,
             photos=photos,
             official_reply=official_reply,
-            raw_payload={"data": raw},
+            raw_payload={"data": raw, "extracted_details": extracted_details},
         )
     except ValidationError as exc:
         raise ProviderParseError(
@@ -270,6 +425,114 @@ def parse_listugcposts_payload(raw_text: str) -> tuple[list[NormalizedReview], s
             reviews.append(_parse_single_review(item))
 
     return reviews, next_page_token
+
+
+def _parse_price_per_person(text: str) -> int | None:
+    """Convert a Google Guided Dining price range string to integer RUB."""
+    normalized = text.replace("\xa0", " ").strip()
+    if not normalized:
+        return None
+    numbers: list[int] = []
+    for match in _INT_DIGITS_RE.findall(normalized):
+        digits = re.sub(r"\s+", "", match)
+        if digits.isdigit():
+            numbers.append(int(digits))
+    if not numbers:
+        return None
+    if len(numbers) >= 2:
+        return (numbers[0] + numbers[1]) // 2
+    return numbers[0]
+
+
+def aggregate_review_insights(
+    reviews: Sequence[NormalizedReview],
+) -> tuple[int | None, str | None, dict[str, float]]:
+    """Aggregate median price per person and average sub-ratings across reviews."""
+    prices: list[int] = []
+    aspect_scores: dict[str, list[int]] = {}
+
+    for rev in reviews:
+        details = rev.raw_payload.get("extracted_details")
+        if not isinstance(details, dict):
+            continue
+        price_str = details.get("price_per_person")
+        if isinstance(price_str, str):
+            parsed_price = _parse_price_per_person(price_str)
+            if parsed_price is not None:
+                prices.append(parsed_price)
+        sub_ratings = details.get("sub_ratings")
+        if isinstance(sub_ratings, dict):
+            for aspect, score in sub_ratings.items():
+                if isinstance(score, int) and not isinstance(score, bool):
+                    aspect_scores.setdefault(str(aspect), []).append(score)
+
+    avg_check_rub: int | None = None
+    avg_check_text: str | None = None
+    if prices:
+        avg_check_rub = int(round(float(statistics.median(prices))))
+        avg_check_text = f"~{avg_check_rub} ₽ (по {len(prices)} отзывам)"
+
+    sub_ratings_avg = {
+        aspect: round(sum(vals) / len(vals), 2) for aspect, vals in aspect_scores.items() if vals
+    }
+    return avg_check_rub, avg_check_text, sub_ratings_avg
+
+
+def build_qv9egd_replay_body(
+    template_body: str,
+    *,
+    page_size: int = 20,
+    cursor: str = "",
+    sort_code: int = 2,
+) -> str | None:
+    """Rewrite page_size, cursor, and sort_code in a captured batchexecute qv9Egd form body."""
+    if not template_body:
+        return None
+    pairs = parse_qsl(template_body, keep_blank_values=True)
+    if not pairs:
+        return None
+
+    freq_index = next((idx for idx, (key, _) in enumerate(pairs) if key == "f.req"), None)
+    if freq_index is None:
+        return None
+
+    try:
+        freq_obj = json.loads(pairs[freq_index][1])
+    except json.JSONDecodeError:
+        return None
+
+    if not isinstance(freq_obj, list) or not freq_obj or not isinstance(freq_obj[0], list):
+        return None
+
+    replaced = False
+    for rpc_call in freq_obj[0]:
+        if (
+            isinstance(rpc_call, list)
+            and len(rpc_call) >= 2
+            and rpc_call[0] == "qv9Egd"
+            and isinstance(rpc_call[1], str)
+        ):
+            try:
+                inner = json.loads(rpc_call[1])
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(inner, list) or len(inner) < 2:
+                return None
+            inner[1] = [page_size, cursor]
+            inner[-1] = [sort_code]
+            rpc_call[1] = json.dumps(inner, separators=(",", ":"), ensure_ascii=False)
+            replaced = True
+            break
+
+    if not replaced:
+        return None
+
+    updated_pairs = list(pairs)
+    updated_pairs[freq_index] = (
+        "f.req",
+        json.dumps(freq_obj, separators=(",", ":"), ensure_ascii=False),
+    )
+    return urlencode(updated_pairs)
 
 
 def finalize_reviews(
@@ -302,13 +565,6 @@ def finalize_reviews(
     return deduped
 
 
-def _with_hl_param(url: str, locale: str) -> str:
-    parsed = urlparse(url)
-    params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "hl"]
-    params.append(("hl", locale))
-    return urlunparse(parsed._replace(query=urlencode(params)))
-
-
 def _parse_rating_and_count(header_text: str | None) -> tuple[Decimal | None, int | None]:
     if not header_text:
         return None, None
@@ -339,6 +595,7 @@ class GoogleMapsProvider(BaseReviewProvider):
     """Provider fetching place summary and reviews from Google Maps via Playwright."""
 
     provider = ProviderType.GOOGLE
+    supports_streaming = True
 
     def __init__(
         self,
@@ -347,6 +604,10 @@ class GoogleMapsProvider(BaseReviewProvider):
         locale: str | None = None,
         timeout_sec: float | None = None,
         scroll_delay_sec: float = 0.8,
+        use_persistent_profile: bool | None = None,
+        profile_dir: str | Path | None = None,
+        channel: str | None = None,
+        max_retries: int = 2,
     ) -> None:
         self.headless = settings.PLAYWRIGHT_HEADLESS if headless is None else headless
         self.locale = locale or settings.GOOGLE_MAPS_LOCALE
@@ -354,6 +615,17 @@ class GoogleMapsProvider(BaseReviewProvider):
             timeout_sec if timeout_sec is not None else settings.DEFAULT_REQUEST_TIMEOUT_SEC
         )
         self.scroll_delay_sec = scroll_delay_sec
+        self.use_persistent_profile = (
+            settings.GOOGLE_USE_PERSISTENT_PROFILE
+            if use_persistent_profile is None
+            else use_persistent_profile
+        )
+        raw_profile = (
+            profile_dir if profile_dir is not None else settings.GOOGLE_PLAYWRIGHT_PROFILE_DIR
+        )
+        self.profile_dir = Path(raw_profile)
+        self.channel = channel if channel is not None else settings.GOOGLE_PLAYWRIGHT_CHANNEL
+        self.max_retries = max(1, max_retries)
 
     async def fetch(
         self,
@@ -363,7 +635,41 @@ class GoogleMapsProvider(BaseReviewProvider):
         since_dt: datetime | None = None,
         max_reviews: int | None = None,
     ) -> ProviderFetchResult:
-        """Open Google Maps place card in Chromium, intercept reviews RPCs, and normalize."""
+        """Fetch location summary and reviews by collecting all pages from iter_pages."""
+        collected: list[NormalizedReview] = []
+        summary: NormalizedSummary | None = None
+
+        async for page in self.iter_pages(
+            external_place_id,
+            canonical_url,
+            start_offset=0,
+            since_dt=since_dt,
+            max_reviews=max_reviews,
+        ):
+            if page.summary is not None:
+                summary = page.summary
+            collected.extend(page.reviews)
+
+        if summary is None:
+            summary = NormalizedSummary(
+                provider=self.provider,
+                external_place_id=external_place_id,
+                canonical_url=canonical_url,
+            )
+
+        return ProviderFetchResult(summary=summary, reviews=collected)
+
+    async def iter_pages(
+        self,
+        external_place_id: str,
+        canonical_url: str,
+        *,
+        start_offset: int = 0,
+        start_cursor: str | None = None,
+        since_dt: datetime | None = None,
+        max_reviews: int | None = None,
+    ) -> AsyncIterator[ReviewPage]:
+        """Stream Google Maps review pages with cursor replay and Limited View fallback."""
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         from playwright.async_api import async_playwright
 
@@ -374,22 +680,50 @@ class GoogleMapsProvider(BaseReviewProvider):
             if since_dt is not None
             else None
         )
-        target_url = _with_hl_param(canonical_url, self.locale)
+        target_url = build_google_place_url(
+            external_place_id,
+            canonical_url,
+            locale=self.locale,
+            gl="ru",
+        )
         timeout_ms = int(self.timeout_sec * 1000)
         browser_locale = "ru-RU" if self.locale.lower().startswith("ru") else self.locale
 
-        captured_texts: list[str] = []
+        preview_place_texts: list[str] = []
+        captured_rpc_texts: list[str] = []
+        captured_templates: list[_CapturedRpcTemplate] = []
         capture_tasks: list[asyncio.Task[None]] = []
         capture_enabled = True
 
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=self.headless)
-            context = await browser.new_context(
-                viewport={"width": 1280, "height": 900},
-                locale=browser_locale,
-                user_agent=DEFAULT_USER_AGENT,
-            )
+            browser: Any = None
+            if self.use_persistent_profile:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                context = await pw.chromium.launch_persistent_context(
+                    user_data_dir=str(self.profile_dir),
+                    headless=self.headless,
+                    channel=self.channel,
+                    viewport={"width": 1280, "height": 900},
+                    locale=browser_locale,
+                    user_agent=DEFAULT_USER_AGENT,
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
+                page = context.pages[0] if context.pages else await context.new_page()
+            else:
+                browser = await pw.chromium.launch(
+                    headless=self.headless,
+                    channel=self.channel,
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
+                context = await browser.new_context(
+                    viewport={"width": 1280, "height": 900},
+                    locale=browser_locale,
+                    user_agent=DEFAULT_USER_AGENT,
+                )
+                page = await context.new_page()
+
             try:
+
                 async def _abort_heavy_assets(route: Any) -> None:
                     if route.request.resource_type in {"image", "media", "font"}:
                         await route.abort()
@@ -397,47 +731,47 @@ class GoogleMapsProvider(BaseReviewProvider):
                         await route.continue_()
 
                 await context.route("**/*", _abort_heavy_assets)
-                page = await context.new_page()
                 page.set_default_timeout(timeout_ms)
 
-                async def _read_response(resp: Any) -> None:
+                async def _read_preview(resp: Any) -> None:
                     if not capture_enabled:
                         return
                     with contextlib.suppress(Exception):
                         text = await resp.text()
                         if capture_enabled and text:
-                            captured_texts.append(text)
+                            preview_place_texts.append(text)
+
+                async def _read_reviews_rpc(resp: Any) -> None:
+                    if not capture_enabled:
+                        return
+                    with contextlib.suppress(Exception):
+                        text = await resp.text()
+                        if capture_enabled and text:
+                            captured_rpc_texts.append(text)
 
                 def _on_response(resp: Any) -> None:
                     url = resp.url
-                    if "listugcposts" in url or "rpcids=qv9Egd" in url:
-                        capture_tasks.append(asyncio.create_task(_read_response(resp)))
+                    if "/maps/preview/place" in url:
+                        capture_tasks.append(asyncio.create_task(_read_preview(resp)))
+                    elif "listugcposts" in url or "rpcids=qv9Egd" in url:
+                        req = resp.request
+                        if "rpcids=qv9Egd" in url and req.method == "POST" and req.post_data:
+                            captured_templates.append(
+                                _CapturedRpcTemplate(url=req.url, post_data=req.post_data)
+                            )
+                        capture_tasks.append(asyncio.create_task(_read_reviews_rpc(resp)))
 
                 page.on("response", _on_response)
 
-                await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                self._raise_if_captcha(page.url)
-
-                if "consent.google" in page.url:
-                    consent_btn = page.locator(
-                        "button:has-text('Принять все'), "
-                        "button:has-text('Accept all'), "
-                        "button:has-text('Отклонить все'), "
-                        "button:has-text('Reject all')"
-                    ).first
-                    if await consent_btn.count():
-                        await consent_btn.click()
-                        await page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
-                        self._raise_if_captcha(page.url)
+                await self._goto_place_with_retry(page, target_url, timeout_ms)
 
                 reviews_tab = page.locator(
-                    "button[role='tab']:has-text('Отзывы'), "
-                    "button[role='tab']:has-text('Reviews')"
+                    "button[role='tab']:has-text('Отзывы'), button[role='tab']:has-text('Reviews')"
                 ).first
                 await reviews_tab.wait_for(state="visible", timeout=timeout_ms)
                 self._raise_if_captcha(page.url)
 
-                rating, ratings_count, parsed_address = await self._extract_dom_summary(page)
+                dom_meta = await self._extract_dom_metadata(page)
                 lat, lon = self._extract_coords(page.url, canonical_url)
 
                 await reviews_tab.click()
@@ -445,73 +779,42 @@ class GoogleMapsProvider(BaseReviewProvider):
 
                 sort_newest_active = await self._try_sort_newest(
                     page,
-                    captured_texts=captured_texts,
+                    captured_texts=captured_rpc_texts,
                     capture_tasks=capture_tasks,
                 )
+                if capture_tasks:
+                    await asyncio.gather(*capture_tasks, return_exceptions=True)
+                    capture_tasks.clear()
 
-                collected: list[NormalizedReview] = []
-                seen_ids: set[str] = set()
-                processed_batches = 0
-                last_next_token: str | None = None
-                stop_scrolling = False
-                stale_scrolls = 0
+                dom_reviews_info = await self._extract_reviews_tab_dom(page)
 
-                async def _drain_captured() -> int:
-                    nonlocal processed_batches, last_next_token, stop_scrolling
-                    if capture_tasks:
-                        await asyncio.gather(*capture_tasks, return_exceptions=True)
-                        capture_tasks.clear()
+                preview_data: dict[str, Any] = {}
+                for raw_preview in reversed(preview_place_texts):
+                    with contextlib.suppress(ProviderParseError):
+                        preview_data = parse_preview_place_payload(raw_preview)
+                        if preview_data:
+                            break
 
-                    added = 0
-                    while processed_batches < len(captured_texts):
-                        raw_payload = captured_texts[processed_batches]
-                        processed_batches += 1
-                        batch_reviews, token = parse_listugcposts_payload(raw_payload)
-                        last_next_token = token
-
-                        for rev in batch_reviews:
-                            if rev.external_review_id in seen_ids:
-                                continue
-                            seen_ids.add(rev.external_review_id)
-
-                            effective_dt = rev.edited_at or rev.published_at
-                            if (
-                                sort_newest_active
-                                and normalized_since is not None
-                                and effective_dt is not None
-                                and effective_dt < normalized_since
-                            ):
-                                stop_scrolling = True
-                                continue
-
-                            collected.append(rev)
-                            added += 1
-
-                            if max_reviews is not None and len(collected) >= max_reviews:
-                                stop_scrolling = True
-                                break
-
-                    if processed_batches > 0 and last_next_token is None:
-                        stop_scrolling = True
-                    return added
-
-                await _drain_captured()
-
-                while not stop_scrolling and stale_scrolls < 4:
-                    scrolled = await self._scroll_reviews_container(page)
-                    await page.wait_for_timeout(int(self.scroll_delay_sec * 1000))
-                    newly_added = await _drain_captured()
-                    if newly_added == 0 or not scrolled:
-                        stale_scrolls += 1
-                    else:
-                        stale_scrolls = 0
-
-                collected = finalize_reviews(
-                    collected,
-                    since_dt=normalized_since,
-                    max_reviews=max_reviews,
+                rating = preview_data.get("rating") or dom_meta["rating"]
+                ratings_count = preview_data.get("ratings_count") or dom_meta["ratings_count"]
+                parsed_address = preview_data.get("parsed_address") or dom_meta["parsed_address"]
+                rating_breakdown = (
+                    preview_data.get("rating_breakdown") or dom_reviews_info["rating_breakdown"]
                 )
+                rubrics = preview_data.get("rubrics") or dom_meta["rubrics"]
+                facts = dom_reviews_info["facts"]
 
+                metadata = SourceMetadata(
+                    rubrics=rubrics,
+                    schedule_summary=dom_meta["schedule_summary"],
+                    facts=facts,
+                    extra={
+                        "authenticated_profile": False,
+                        "rpc_endpoint": "batchexecute:qv9Egd"
+                        if captured_templates
+                        else "listugcposts",
+                    },
+                )
                 summary = NormalizedSummary(
                     provider=self.provider,
                     external_place_id=external_place_id,
@@ -522,8 +825,196 @@ class GoogleMapsProvider(BaseReviewProvider):
                     parsed_address=parsed_address,
                     latitude=lat,
                     longitude=lon,
+                    rating_breakdown=rating_breakdown,
+                    metadata=metadata,
                 )
-                return ProviderFetchResult(summary=summary, reviews=collected)
+
+                template = captured_templates[-1] if captured_templates else None
+                seen_ids: set[str] = set()
+                all_collected: list[NormalizedReview] = []
+                offset = start_offset
+
+                initial_reviews: list[NormalizedReview] = []
+                next_token: str | None = None
+                for raw_rpc in captured_rpc_texts:
+                    batch_reviews, batch_token = parse_listugcposts_payload(raw_rpc)
+                    initial_reviews.extend(batch_reviews)
+                    next_token = batch_token
+
+                dom_limited = bool(dom_reviews_info["limited_view_detected"])
+                is_limited_view = dom_limited or (
+                    next_token is None and (ratings_count or 0) > 5 and len(initial_reviews) <= 5
+                )
+                summary.metadata.extra["authenticated_profile"] = (
+                    self.use_persistent_profile
+                    and has_saved_auth_session(self.profile_dir)
+                    and not is_limited_view
+                )
+
+                if start_cursor and not is_limited_view and template is not None:
+                    resumed_text = await self._replay_qv9egd(
+                        page,
+                        template,
+                        page_size=20,
+                        cursor=start_cursor,
+                        sort_code=2,
+                    )
+                    resumed_ok = False
+                    if resumed_text:
+                        with contextlib.suppress(ProviderParseError):
+                            res_reviews, res_token = parse_listugcposts_payload(resumed_text)
+                            if res_reviews or res_token:
+                                initial_reviews = res_reviews
+                                next_token = res_token
+                                resumed_ok = True
+                    if not resumed_ok:
+                        logger.warning(
+                            "Google Maps start_cursor could not be resumed for %s; "
+                            "falling back to page 1.",
+                            external_place_id,
+                        )
+
+                if is_limited_view:
+                    # Try one extra replay with sort_code=1 to gather up to ~10 unique reviews.
+                    merged_reviews = list(initial_reviews)
+                    if template is not None and (
+                        max_reviews is None or len(merged_reviews) < max_reviews
+                    ):
+                        extra_sort_code = 1 if sort_newest_active else 2
+                        extra_text = await self._replay_qv9egd(
+                            page,
+                            template,
+                            page_size=20,
+                            cursor="",
+                            sort_code=extra_sort_code,
+                        )
+                        if extra_text:
+                            with contextlib.suppress(ProviderParseError):
+                                extra_reviews, _ = parse_listugcposts_payload(extra_text)
+                                merged_reviews.extend(extra_reviews)
+
+                    page_reviews, reached_since, _ = self._filter_batch(
+                        merged_reviews,
+                        seen_ids=seen_ids,
+                        since_dt=normalized_since,
+                        max_reviews=max_reviews,
+                        already_collected=0,
+                    )
+                    all_collected.extend(page_reviews)
+                    avg_rub, avg_text, sub_avgs = aggregate_review_insights(all_collected)
+                    if avg_rub is not None:
+                        summary.metadata.average_check_rub = avg_rub
+                        summary.metadata.average_check_text = avg_text
+                    if sub_avgs:
+                        summary.metadata.extra["sub_ratings_avg"] = sub_avgs
+                    summary.metadata.extra["limited_view"] = True
+                    summary.metadata.extra["limited_view_reason"] = (
+                        dom_reviews_info["limited_view_reason"]
+                        or "Google Maps Limited View (not signed in)"
+                    )
+
+                    yield ReviewPage(
+                        reviews=page_reviews,
+                        offset=offset,
+                        next_offset=offset + len(page_reviews),
+                        has_more=False,
+                        summary=summary,
+                        reached_since_cutoff=reached_since,
+                        next_cursor=None,
+                        limited_view=True,
+                    )
+                    return
+
+                # Full cursor-based pagination (authenticated profile / non-limited session)
+                first_page_reviews, reached_since, hit_max = self._filter_batch(
+                    initial_reviews,
+                    seen_ids=seen_ids,
+                    since_dt=normalized_since,
+                    max_reviews=max_reviews,
+                    already_collected=0,
+                )
+                all_collected.extend(first_page_reviews)
+                avg_rub, avg_text, sub_avgs = aggregate_review_insights(all_collected)
+                if avg_rub is not None:
+                    summary.metadata.average_check_rub = avg_rub
+                    summary.metadata.average_check_text = avg_text
+                if sub_avgs:
+                    summary.metadata.extra["sub_ratings_avg"] = sub_avgs
+                summary.metadata.extra["limited_view"] = False
+
+                has_more = bool(next_token) and not reached_since and not hit_max
+                first_next_offset = offset + len(first_page_reviews)
+                yield ReviewPage(
+                    reviews=first_page_reviews,
+                    offset=offset,
+                    next_offset=first_next_offset,
+                    has_more=has_more,
+                    summary=summary,
+                    reached_since_cutoff=reached_since,
+                    next_cursor=next_token if has_more else None,
+                    limited_view=False,
+                )
+                offset = first_next_offset
+
+                while has_more and next_token is not None:
+                    if self.scroll_delay_sec > 0:
+                        await asyncio.sleep(self.scroll_delay_sec)
+
+                    raw_next: str | None = None
+                    if template is not None:
+                        raw_next = await self._replay_qv9egd(
+                            page,
+                            template,
+                            page_size=20,
+                            cursor=next_token,
+                            sort_code=2 if sort_newest_active else 1,
+                        )
+
+                    if not raw_next:
+                        # Fallback to DOM scroll if direct fetch returned empty
+                        prev_len = len(captured_rpc_texts)
+                        scrolled = await self._scroll_reviews_container(page)
+                        await page.wait_for_timeout(int(self.scroll_delay_sec * 1000))
+                        if capture_tasks:
+                            await asyncio.gather(*capture_tasks, return_exceptions=True)
+                            capture_tasks.clear()
+                        if scrolled and len(captured_rpc_texts) > prev_len:
+                            raw_next = captured_rpc_texts[-1]
+
+                    if not raw_next:
+                        break
+
+                    try:
+                        batch_reviews, new_token = parse_listugcposts_payload(raw_next)
+                    except ProviderParseError:
+                        break
+
+                    page_reviews, reached_since, hit_max = self._filter_batch(
+                        batch_reviews,
+                        seen_ids=seen_ids,
+                        since_dt=normalized_since,
+                        max_reviews=max_reviews,
+                        already_collected=len(all_collected),
+                    )
+                    if not page_reviews and new_token == next_token:
+                        break
+
+                    all_collected.extend(page_reviews)
+                    next_token = new_token
+                    has_more = bool(next_token) and not reached_since and not hit_max
+                    next_offset = offset + len(page_reviews)
+
+                    yield ReviewPage(
+                        reviews=page_reviews,
+                        offset=offset,
+                        next_offset=next_offset,
+                        has_more=has_more,
+                        summary=None,
+                        reached_since_cutoff=reached_since,
+                        next_cursor=next_token if has_more else None,
+                        limited_view=False,
+                    )
+                    offset = next_offset
 
             except PlaywrightTimeoutError as exc:
                 raise ProviderTimeoutError(
@@ -535,17 +1026,109 @@ class GoogleMapsProvider(BaseReviewProvider):
                     task.cancel()
                 with contextlib.suppress(Exception):
                     await context.close()
-                with contextlib.suppress(Exception):
-                    await browser.close()
+                if browser is not None:
+                    with contextlib.suppress(Exception):
+                        await browser.close()
+
+    async def _goto_place_with_retry(self, page: Any, target_url: str, timeout_ms: int) -> None:
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+        retryer = AsyncRetrying(
+            stop=stop_after_attempt(self.max_retries),
+            wait=wait_none(),
+            retry=retry_if_exception_type(ProviderTimeoutError),
+            reraise=True,
+        )
+        async for attempt in retryer:
+            with attempt:
+                try:
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    self._raise_if_captcha(page.url)
+
+                    if "consent.google" in page.url:
+                        consent_btn = page.locator(
+                            "button:has-text('Принять все'), "
+                            "button:has-text('Accept all'), "
+                            "button:has-text('Отклонить все'), "
+                            "button:has-text('Reject all')"
+                        ).first
+                        if await consent_btn.count():
+                            await consent_btn.click()
+                            await page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+                            self._raise_if_captcha(page.url)
+                except PlaywrightTimeoutError as exc:
+                    raise ProviderTimeoutError(f"Google Maps navigation timed out: {exc}") from exc
+
+    async def _replay_qv9egd(
+        self,
+        page: Any,
+        template: _CapturedRpcTemplate,
+        *,
+        page_size: int,
+        cursor: str,
+        sort_code: int,
+    ) -> str | None:
+        body = build_qv9egd_replay_body(
+            template.post_data,
+            page_size=page_size,
+            cursor=cursor,
+            sort_code=sort_code,
+        )
+        if not body:
+            return None
+        try:
+            return await page.evaluate(
+                """async ({url, body}) => {
+                    const ct = 'application/x-www-form-urlencoded;charset=UTF-8';
+                    const r = await fetch(url, {
+                        method: 'POST',
+                        credentials: 'include',
+                        headers: {'content-type': ct},
+                        body,
+                    });
+                    if (!r.ok) return null;
+                    return await r.text();
+                }""",
+                {"url": template.url, "body": body},
+            )
+        except Exception:
+            return None
+
+    def _filter_batch(
+        self,
+        reviews: Sequence[NormalizedReview],
+        *,
+        seen_ids: set[str],
+        since_dt: datetime | None,
+        max_reviews: int | None,
+        already_collected: int,
+    ) -> tuple[list[NormalizedReview], bool, bool]:
+        filtered: list[NormalizedReview] = []
+        reached_since = False
+        hit_max = False
+
+        for rev in reviews:
+            if rev.external_review_id in seen_ids:
+                continue
+            seen_ids.add(rev.external_review_id)
+
+            effective_dt = rev.edited_at or rev.published_at
+            if since_dt is not None and effective_dt is not None and effective_dt < since_dt:
+                reached_since = True
+                continue
+
+            filtered.append(rev)
+            if max_reviews is not None and (already_collected + len(filtered)) >= max_reviews:
+                hit_max = True
+                break
+
+        return filtered, reached_since, hit_max
 
     def _raise_if_captcha(self, url: str) -> None:
         if "/sorry/" in url or "sorry/index" in url:
             raise CaptchaRequiredError(f"Google Maps blocked request with CAPTCHA: {url}")
 
-    async def _extract_dom_summary(
-        self,
-        page: Any,
-    ) -> tuple[Decimal | None, int | None, str | None]:
+    async def _extract_dom_metadata(self, page: Any) -> dict[str, Any]:
         header_loc = page.locator("div.F7nice").first
         header_text: str | None = None
         if await header_loc.count():
@@ -572,11 +1155,89 @@ class GoogleMapsProvider(BaseReviewProvider):
             if await addr_btn.count():
                 aria_addr = await addr_btn.get_attribute("aria-label")
                 if aria_addr:
-                    parsed_address = _clean_str(
-                        re.sub(r"^(?:Адрес|Address):\s*", "", aria_addr)
-                    )
+                    parsed_address = _clean_str(re.sub(r"^(?:Адрес|Address):\s*", "", aria_addr))
 
-        return rating, ratings_count, parsed_address
+        dom_extra = await page.evaluate(
+            """() => {
+                const catBtn = document.querySelector('button[jsaction*="category"]');
+                const rubrics = catBtn && catBtn.innerText.trim()
+                    ? [catBtn.innerText.trim()]
+                    : [];
+                const hourSel = 'button[aria-label*="часы работы"], button[aria-label*="hours"]';
+                const hourBtns = Array.from(document.querySelectorAll(hourSel))
+                    .map(b => b.getAttribute('aria-label') || '')
+                    .filter(Boolean);
+                let schedule = null;
+                if (hourBtns.length > 0) {
+                    schedule = hourBtns
+                        .map(s => s
+                            .replace(/,\\s*Скопировать часы работы$/i, '')
+                            .replace(/,\\s*Copy hours$/i, '')
+                        )
+                        .join('; ');
+                }
+                return {rubrics, schedule};
+            }"""
+        )
+
+        return {
+            "rating": rating,
+            "ratings_count": ratings_count,
+            "parsed_address": parsed_address,
+            "rubrics": dom_extra.get("rubrics", []),
+            "schedule_summary": dom_extra.get("schedule"),
+        }
+
+    async def _extract_reviews_tab_dom(self, page: Any) -> dict[str, Any]:
+        raw_info = await page.evaluate(
+            """() => {
+                const bars = Array.from(document.querySelectorAll('tr.BHOKXe[aria-label]'))
+                    .map(el => el.getAttribute('aria-label') || '');
+                const chips = Array.from(
+                    document.querySelectorAll('button.e2moi, div[role="radio"].e2moi')
+                ).map(el => (el.innerText || '').trim()).filter(Boolean);
+
+                const bannerEl = document.querySelector('.S3H0Nb');
+                const bodyText = document.body.innerText || '';
+                const bannerText = bannerEl ? (bannerEl.innerText || '') : '';
+                let limitedReason = null;
+                if (bannerEl && /ограниченная версия|limited view/i.test(bannerText)) {
+                    limitedReason = bannerText.replace(/\\s+/g, ' ').trim();
+                } else if (/ограниченная версия google карт|limited view/i.test(bodyText)) {
+                    limitedReason = 'Это ограниченная версия Google Карт';
+                }
+                return {
+                    bars,
+                    chips,
+                    limited_view_detected: Boolean(limitedReason),
+                    limited_view_reason: limitedReason,
+                };
+            }"""
+        )
+
+        rating_breakdown: dict[str, int] = {}
+        for bar_label in raw_info.get("bars", []):
+            normalized = bar_label.replace("\xa0", " ")
+            m = _BREAKDOWN_STAR_RE.search(normalized)
+            if m:
+                digits = re.sub(r"\s+", "", m.group(2))
+                if digits.isdigit():
+                    rating_breakdown[m.group(1)] = int(digits)
+
+        facts: list[ReviewFact] = []
+        for chip_text in raw_info.get("chips", []):
+            m = re.match(r"^(.+?)\s+(\d+)$", chip_text.replace("\xa0", " "))
+            if m:
+                facts.append(ReviewFact(name=m.group(1).strip(), total_count=int(m.group(2))))
+            else:
+                facts.append(ReviewFact(name=chip_text))
+
+        return {
+            "rating_breakdown": rating_breakdown,
+            "facts": facts,
+            "limited_view_detected": raw_info.get("limited_view_detected", False),
+            "limited_view_reason": raw_info.get("limited_view_reason"),
+        }
 
     def _extract_coords(
         self,
