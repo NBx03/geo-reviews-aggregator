@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import re
+import sqlite3
 import statistics
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -71,11 +72,31 @@ def strip_xssi_prefix(raw_text: str) -> str:
 
 
 def has_saved_auth_session(profile_dir: Path | str) -> bool:
-    """Check whether a Chromium persistent profile directory already contains saved cookies."""
+    """Check whether a Chromium persistent profile contains Google auth cookies."""
     base = Path(profile_dir)
-    return (base / "Default" / "Network" / "Cookies").is_file() or (
-        base / "Default" / "Cookies"
-    ).is_file()
+    for candidate in (base / "Default" / "Network" / "Cookies", base / "Default" / "Cookies"):
+        if not candidate.is_file():
+            continue
+        try:
+            conn = sqlite3.connect(
+                f"file:{candidate.as_posix()}?mode=ro",
+                uri=True,
+                timeout=0.5,
+            )
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM cookies "
+                    "WHERE host_key LIKE '%google.com' "
+                    "AND name IN ('SID', 'SAPISID', '__Secure-1PSID', '__Secure-3PSID') "
+                    "LIMIT 1"
+                ).fetchone()
+                if row is not None:
+                    return True
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+    return False
 
 
 def _get_nested(data: Any, *path: int | str, default: Any = None) -> Any:
@@ -444,6 +465,20 @@ def _parse_price_per_person(text: str) -> int | None:
     return numbers[0]
 
 
+def _pluralize_reviews_ru(count: int) -> str:
+    mod100 = count % 100
+    mod10 = count % 10
+    if 11 <= mod100 <= 14:
+        word = "отзывов"
+    elif mod10 == 1:
+        word = "отзыв"
+    elif 2 <= mod10 <= 4:
+        word = "отзыва"
+    else:
+        word = "отзывов"
+    return f"{count} {word}"
+
+
 def aggregate_review_insights(
     reviews: Sequence[NormalizedReview],
 ) -> tuple[int | None, str | None, dict[str, float]]:
@@ -470,7 +505,7 @@ def aggregate_review_insights(
     avg_check_text: str | None = None
     if prices:
         avg_check_rub = int(round(float(statistics.median(prices))))
-        avg_check_text = f"~{avg_check_rub} ₽ (по {len(prices)} отзывам)"
+        avg_check_text = f"~{avg_check_rub} ₽ ({_pluralize_reviews_ru(len(prices))})"
 
     sub_ratings_avg = {
         aspect: round(sum(vals) / len(vals), 2) for aspect, vals in aspect_scores.items() if vals

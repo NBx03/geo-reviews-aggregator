@@ -313,7 +313,7 @@ class TestGoogleRichMetadataAndReplay:
         avg_check, avg_text, sub_avgs = aggregate_review_insights(reviews)
         # Prices are 1500 and 4000 -> median is 2750
         assert avg_check == 2750
-        assert avg_text == "~2750 ₽ (по 2 отзывам)"
+        assert avg_text == "~2750 ₽ (2 отзыва)"
         assert sub_avgs == {"Еда": 4.5, "Сервис": 4.0, "Атмосфера": 5.0}
 
     def test_auto_translated_review_and_grass_cs_photo(self) -> None:
@@ -386,8 +386,26 @@ class TestGoogleRichMetadataAndReplay:
         assert build_qv9egd_replay_body("invalid=1") is None
 
     def test_has_saved_auth_session_checks_cookies(self, tmp_path: Path) -> None:
+        import sqlite3
+
         assert has_saved_auth_session(tmp_path) is False
         cookie_file = tmp_path / "Default" / "Network" / "Cookies"
         cookie_file.parent.mkdir(parents=True, exist_ok=True)
-        cookie_file.write_bytes(b"sqlite")
+
+        # Anonymous Google cookies (SOCS, NID) -> False
+        conn = sqlite3.connect(cookie_file)
+        conn.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT)")
+        conn.execute(
+            "INSERT INTO cookies VALUES "
+            "('.google.com', 'SOCS', 'anon'), ('.google.com', 'NID', '1')"
+        )
+        conn.commit()
+        conn.close()
+        assert has_saved_auth_session(tmp_path) is False
+
+        # Real Google auth cookie -> True
+        conn = sqlite3.connect(cookie_file)
+        conn.execute("INSERT INTO cookies VALUES ('.google.com', '__Secure-1PSID', 'auth-token')")
+        conn.commit()
+        conn.close()
         assert has_saved_auth_session(tmp_path) is True
