@@ -232,6 +232,27 @@ class ReviewHistoryItem(BaseModel):
     recorded_at: datetime
 
 
+class SourceComparisonRow(BaseModel):
+    """Per-provider breakdown row inside LocationInsights."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    provider: ProviderType
+    rating: Decimal | None = None
+    ratings_count: int | None = None
+    reviews_count: int | None = None
+    average_check_rub: int | None = None
+    average_check_text: str | None = None
+    sub_ratings_avg: dict[str, float] = Field(default_factory=dict)
+    limited_view: bool = False
+    limited_view_reason: str | None = None
+    backfill_completed: bool = False
+    backfill_offset: int = 0
+    has_cursor: bool = False
+    last_sync_status: str | None = None
+    last_synced_at: datetime | None = None
+
+
 class LocationInsights(BaseModel):
     """Aggregated business insights and operational telemetry for a location."""
 
@@ -260,6 +281,7 @@ class LocationInsights(BaseModel):
     deleted_reviews_count: int = 0
     recent_history: list[ReviewHistoryItem] = Field(default_factory=list)
     backfill_status: dict[ProviderType, dict[str, Any]] = Field(default_factory=dict)
+    sources: list[SourceComparisonRow] = Field(default_factory=list)
 
 
 class BranchComparisonRow(BaseModel):
@@ -277,6 +299,7 @@ class BranchComparisonRow(BaseModel):
     unanswered_negative_count: int = 0
     providers: list[ProviderType] = Field(default_factory=list)
     warnings_count: int = 0
+    is_synced: bool = True
 
 
 class OrganizationSummary(BaseModel):

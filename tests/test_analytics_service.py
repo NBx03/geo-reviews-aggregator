@@ -252,9 +252,12 @@ def test_cli_help_and_json_smoke(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = CliRunner()
-    for cmd in ("doctor", "discover-branches", "org-summary", "insights"):
+    for cmd in ("doctor", "discover-branches", "org-summary", "insights", "add-source", "sync-org"):
         res = runner.invoke(app, [cmd, "--help"])
         assert res.exit_code == 0
+
+    auth_res = runner.invoke(app, ["auth", "google", "--help"])
+    assert auth_res.exit_code == 0
 
     from uuid import uuid4
 
@@ -287,3 +290,83 @@ def test_cli_help_and_json_smoke(
     ins_res = runner.invoke(app, ["insights", str(loc_id), "--json"])
     assert ins_res.exit_code == 0
     assert json.loads(ins_res.stdout)["location_name"] == "Smoke Branch"
+
+
+async def test_location_insights_sources_comparison_and_unsynced_branch_flag(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    org_name = "Test MultiSource Insights Org"
+    twogis_id = "70000001099881111"
+    google_id = "0x42dfe6053ac00eed:0xdc1b695ea2566660"
+
+    p_2gis = _MutableAnalyticsProvider(twogis_id)
+    p_2gis.summary = NormalizedSummary(
+        provider=ProviderType.TWOGIS,
+        external_place_id=twogis_id,
+        rating=Decimal("4.8"),
+        ratings_count=200,
+        reviews_count=50,
+        metadata=SourceMetadata(average_check_rub=300),
+    )
+    p_2gis.reviews = [_review("tg-1", 5, "Вкусно")]
+
+    p_google = _MutableAnalyticsProvider(google_id)
+    p_google.summary = NormalizedSummary(
+        provider=ProviderType.GOOGLE,
+        external_place_id=google_id,
+        rating=Decimal("3.4"),
+        ratings_count=22,
+        reviews_count=5,
+        metadata=SourceMetadata(
+            average_check_rub=1500,
+            average_check_text="~1500 ₽ (по 2 отзывам)",
+            extra={
+                "limited_view": True,
+                "limited_view_reason": "Limited View",
+                "sub_ratings_avg": {"Еда": 3.75, "Сервис": 2.6, "Атмосфера": 4.0},
+            },
+        ),
+    )
+    p_google.reviews = [_review("gg-1", 4, "Хорошо")]
+
+    sync_service = SyncService(
+        session_factory,
+        providers={ProviderType.TWOGIS: p_2gis, ProviderType.GOOGLE: p_google},
+    )
+    analytics = AnalyticsService(session_factory)
+
+    try:
+        loc_synced, _ = await sync_service.add_location_with_urls(
+            org_name,
+            "Филиал Синхронизированный",
+            [
+                f"https://2gis.ru/firm/{twogis_id}",
+                f"https://www.google.com/maps/place/Test/@55.01,82.96,17z/data=!3m1!4b1!4m6!3m5!1s{google_id}!8m2!3d55.0121!4d82.9603",
+            ],
+        )
+        loc_unsynced, _ = await sync_service.add_location_with_urls(
+            org_name,
+            "Филиал Новый",
+            ["https://2gis.ru/firm/70000001099882222"],
+        )
+        await sync_service.sync_location(loc_synced.id, mode=SyncMode.FULL)
+
+        insights = await analytics.get_location_insights(loc_synced.id)
+        by_provider = {row.provider: row for row in insights.sources}
+        assert set(by_provider) == {ProviderType.TWOGIS, ProviderType.GOOGLE}
+        assert by_provider[ProviderType.TWOGIS].average_check_rub == 300
+        assert by_provider[ProviderType.TWOGIS].limited_view is False
+        assert by_provider[ProviderType.GOOGLE].average_check_rub == 1500
+        assert by_provider[ProviderType.GOOGLE].sub_ratings_avg == {
+            "Еда": 3.75,
+            "Сервис": 2.6,
+            "Атмосфера": 4.0,
+        }
+        assert by_provider[ProviderType.GOOGLE].limited_view is True
+
+        summary = await analytics.get_organization_summary(org_name)
+        by_branch_id = {b.location_id: b for b in summary.branches}
+        assert by_branch_id[loc_synced.id].is_synced is True
+        assert by_branch_id[loc_unsynced.id].is_synced is False
+    finally:
+        await _cleanup_org(session_factory, org_name)

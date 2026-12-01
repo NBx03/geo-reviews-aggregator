@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+import os
+import shutil
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Annotated, Any
@@ -28,6 +30,7 @@ from reviews_agg.db.models import (
 )
 from reviews_agg.db.session import async_session_factory, engine
 from reviews_agg.providers.base import ProviderError
+from reviews_agg.providers.google import has_saved_auth_session
 from reviews_agg.repositories import (
     get_location_with_sources,
     list_locations,
@@ -41,8 +44,63 @@ app = typer.Typer(
     help="Aggregate and inspect reviews across 2GIS, Google Maps, and Yandex Maps.",
     no_args_is_help=True,
 )
+auth_app = typer.Typer(
+    name="auth",
+    help="Manage persistent browser authentication profiles.",
+    no_args_is_help=True,
+)
+app.add_typer(auth_app, name="auth")
 console = Console()
 err_console = Console(stderr=True)
+
+
+def _detect_system_browser_channel() -> str | None:
+    """Detect installed Chrome or Edge channel for Google sign-in."""
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    chrome_candidates = [
+        shutil.which("chrome"),
+        shutil.which("google-chrome"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        str(Path(local_app_data) / "Google" / "Chrome" / "Application" / "chrome.exe")
+        if local_app_data
+        else "",
+    ]
+    for path in chrome_candidates:
+        if path and Path(path).is_file():
+            return "chrome"
+
+    edge_candidates = [
+        shutil.which("msedge"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    for path in edge_candidates:
+        if path and Path(path).is_file():
+            return "msedge"
+
+    return None
+
+
+def _resolve_google_channel(explicit_channel: str | None = None) -> tuple[str | None, str]:
+    if explicit_channel is not None:
+        normalized = explicit_channel.strip().lower()
+        if normalized == "chromium":
+            return None, "explicit: bundled chromium"
+        if normalized in {"chrome", "msedge"}:
+            return normalized, f"explicit: {normalized}"
+        raise typer.BadParameter("Channel must be one of: chrome, msedge, chromium.")
+
+    if settings.GOOGLE_PLAYWRIGHT_CHANNEL:
+        return (
+            settings.GOOGLE_PLAYWRIGHT_CHANNEL,
+            f"configured: {settings.GOOGLE_PLAYWRIGHT_CHANNEL}",
+        )
+
+    detected = _detect_system_browser_channel()
+    if detected:
+        return detected, f"auto-detected: {detected}"
+    return None, "auto-detected: bundled chromium"
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -179,7 +237,13 @@ def list_locations_cmd() -> None:
 
     for loc in locations:
         providers_str = ", ".join(sorted(src.provider.value for src in loc.sources)) or "-"
-        rating_str = f"{loc.weighted_rating:.2f}" if loc.weighted_rating is not None else "-"
+        is_synced = bool(loc.sources) and not all(src.last_synced_at is None for src in loc.sources)
+        if not is_synced:
+            rating_str = "[yellow]not synced[/yellow]"
+        elif loc.weighted_rating is not None:
+            rating_str = f"{loc.weighted_rating:.2f}"
+        else:
+            rating_str = "-"
         warn_count = len(loc.validation_warnings)
         warn_str = f"[yellow]{warn_count}[/yellow]" if warn_count else "0"
         table.add_row(
@@ -515,6 +579,28 @@ def doctor_cmd() -> None:
             )
         )
 
+        profile_dir = Path(settings.GOOGLE_PLAYWRIGHT_PROFILE_DIR)
+        if has_saved_auth_session(profile_dir):
+            rows.append(
+                (
+                    "Google Playwright Profile",
+                    "[green]OK[/green]",
+                    f"session saved in {settings.GOOGLE_PLAYWRIGHT_PROFILE_DIR}",
+                )
+            )
+        else:
+            rows.append(
+                (
+                    "Google Playwright Profile",
+                    "[yellow]WARN[/yellow]",
+                    "anonymous mode — Limited View caps reviews to 5; "
+                    "run 'reviews-agg auth google'",
+                )
+            )
+
+        _, channel_desc = _resolve_google_channel()
+        rows.append(("Google Browser Channel", "[green]OK[/green]", channel_desc))
+
         try:
             from reviews_agg.providers import TwoGisProvider
 
@@ -666,11 +752,16 @@ def org_summary_cmd(
     table.add_column("Warnings", justify="right")
 
     for row in summary.branches:
+        rating_cell = (
+            "[yellow]not synced[/yellow]"
+            if not row.is_synced
+            else (f"{row.weighted_rating:.2f}" if row.weighted_rating is not None else "-")
+        )
         table.add_row(
             str(row.location_id)[:8],
             row.location_name,
             row.address or "-",
-            f"{row.weighted_rating:.2f}" if row.weighted_rating is not None else "-",
+            rating_cell,
             f"{row.total_ratings_count} / {row.total_reviews_count}",
             f"{row.average_check_rub} ₽" if row.average_check_rub is not None else "-",
             str(row.unanswered_negative_count),
@@ -743,6 +834,43 @@ def insights_cmd(
     if insights.ai_summary:
         profile_lines.append(f"AI Summary: {insights.ai_summary}")
     console.print(Panel("\n".join(profile_lines), title=f"Location Insights ({loc_uuid})"))
+
+    if insights.sources:
+        src_table = Table(title="Sources Comparison")
+        src_table.add_column("Provider", style="cyan")
+        src_table.add_column("Rating", justify="right")
+        src_table.add_column("Ratings / Reviews", justify="right")
+        src_table.add_column("Avg Check", justify="right")
+        src_table.add_column("Sub-Ratings")
+        src_table.add_column("Sync / Backfill")
+        src_table.add_column("Notes")
+        for src in insights.sources:
+            src_check = src.average_check_text or (
+                f"{src.average_check_rub} ₽" if src.average_check_rub is not None else "-"
+            )
+            sub_str = (
+                ", ".join(f"{k}: {v:g}" for k, v in src.sub_ratings_avg.items())
+                if src.sub_ratings_avg
+                else "-"
+            )
+            backfill_str = "done" if src.backfill_completed else f"offset={src.backfill_offset}"
+            sync_str = f"{src.last_sync_status or 'not synced'} | {backfill_str}"
+            notes_str = (
+                "[yellow]Limited View (run: reviews-agg auth google)[/yellow]"
+                if src.limited_view
+                else "-"
+            )
+            src_table.add_row(
+                src.provider.value,
+                f"{src.rating:.2f}" if src.rating is not None else "-",
+                f"{src.ratings_count if src.ratings_count is not None else '-'} / "
+                f"{src.reviews_count if src.reviews_count is not None else '-'}",
+                src_check,
+                sub_str,
+                sync_str,
+                notes_str,
+            )
+        console.print(src_table)
 
     dist_table = Table(title="Rating Distribution (1–5★)")
     dist_table.add_column("Stars", justify="right")
@@ -827,3 +955,184 @@ def insights_cmd(
                 ", ".join(entry.changed_fields) or "-",
             )
         console.print(hist_table)
+
+
+@auth_app.command("google")
+def auth_google_cmd(
+    channel: Annotated[
+        str | None,
+        typer.Option("--channel", help="Browser channel: chrome, msedge, or chromium."),
+    ] = None,
+) -> None:
+    """Open a persistent browser window to sign into Google Maps for full review history."""
+    resolved_channel, channel_desc = _resolve_google_channel(channel)
+    profile_dir = Path(settings.GOOGLE_PLAYWRIGHT_PROFILE_DIR)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _interactive_login() -> bool:
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=False,
+                channel=resolved_channel,
+                viewport={"width": 1280, "height": 900},
+                locale="ru-RU",
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(
+                    "https://www.google.com/maps?hl=ru&gl=ru",
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+                console.print(
+                    Panel(
+                        "\n".join(
+                            [
+                                f"Browser Channel: {channel_desc}",
+                                f"Profile Directory: {profile_dir}",
+                                "",
+                                "1. Sign in to your Google account in the opened browser window.",
+                                "2. Open any place card and verify Limited View is gone.",
+                                "3. Return to this terminal and press Enter to save & close.",
+                            ]
+                        ),
+                        title="Google Maps Authentication",
+                    )
+                )
+                await asyncio.to_thread(input, "Press Enter after completing Google sign-in...")
+            finally:
+                await context.close()
+        return has_saved_auth_session(profile_dir)
+
+    saved = _run_async(_interactive_login())
+    if saved:
+        console.print(f"[green]Google session saved[/green] in {profile_dir}")
+    else:
+        console.print(f"[yellow]No cookie file detected[/yellow] in {profile_dir}")
+
+
+@app.command("add-source")
+def add_source_cmd(
+    location_id: Annotated[str, typer.Argument(help="Existing location UUID.")],
+    url: Annotated[str, typer.Option("--url", help="Map provider URL to attach.")],
+) -> None:
+    """Attach or update a map provider source on an existing location."""
+    loc_uuid = _parse_uuid(location_id)
+
+    async def _op():
+        service = SyncService(async_session_factory)
+        return await service.add_source_to_location(loc_uuid, url)
+
+    try:
+        source, warnings = _run_async(_op())
+    except (ValueError, ProviderError) as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    coords = (
+        f"{source.latitude:.6f}, {source.longitude:.6f}"
+        if source.latitude is not None and source.longitude is not None
+        else "-"
+    )
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    f"Provider: {source.provider.value}",
+                    f"External Place ID: {source.external_place_id or '-'}",
+                    f"Coordinates: {coords}",
+                    f"Canonical URL: {source.canonical_url or source.raw_url}",
+                ]
+            ),
+            title=f"Source Attached ({loc_uuid})",
+        )
+    )
+    if warnings:
+        warn_lines = [
+            f"{w.code}: {w.provider_a.value} vs {w.provider_b.value} — "
+            f"{w.distance_meters:.1f} m (threshold {w.threshold_meters:.1f} m)"
+            for w in warnings
+        ]
+        console.print(
+            Panel(
+                "\n".join(warn_lines),
+                title="[yellow]Geo Mismatch Warnings[/yellow]",
+                border_style="yellow",
+            )
+        )
+
+
+@app.command("sync-org")
+def sync_org_cmd(
+    org_name_or_id: Annotated[str, typer.Argument(help="Organization name or UUID.")],
+    mode: Annotated[SyncMode, typer.Option("--mode", help="Sync mode.")] = SyncMode.DELTA,
+    providers: Annotated[
+        list[ProviderType] | None,
+        typer.Option("--provider", help="Filter specific providers to sync."),
+    ] = None,
+    max_reviews: Annotated[
+        int | None,
+        typer.Option("--max-reviews", min=1, help="Max reviews per provider."),
+    ] = None,
+    time_budget: Annotated[
+        float | None,
+        typer.Option("--time-budget", min=0.1, help="Soft per-source time budget in seconds."),
+    ] = None,
+    only_unsynced: Annotated[
+        bool,
+        typer.Option("--only-unsynced", help="Sync only branches that have never been synced."),
+    ] = False,
+) -> None:
+    """Synchronize all (or only unsynced) branches of an organization sequentially."""
+
+    async def _op():
+        service = SyncService(async_session_factory)
+        return await service.sync_organization(
+            org_name_or_id,
+            providers=providers,
+            mode=mode,
+            max_reviews=max_reviews,
+            time_budget_sec=time_budget,
+            only_unsynced=only_unsynced,
+        )
+
+    try:
+        results = _run_async(_op())
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not results:
+        if only_unsynced:
+            console.print(f"[dim]No unsynced branches found for '{org_name_or_id}'.[/dim]")
+        else:
+            console.print(f"[dim]No matching branches found for '{org_name_or_id}'.[/dim]")
+        return
+
+    table = Table(title=f"Organization Sync ({org_name_or_id})")
+    table.add_column("Branch", style="cyan")
+    table.add_column("Status")
+    table.add_column("Weighted Rating", justify="right")
+    table.add_column("Fetched / Ins / Upd", justify="right")
+    table.add_column("Stop Reason / Notes")
+
+    for loc, report in results:
+        fetched = sum(s.fetched for s in report.sources)
+        inserted = sum(s.inserted for s in report.sources)
+        updated = sum(s.updated for s in report.sources)
+        notes = ", ".join(
+            f"{s.provider.value}: {s.stop_reason or s.error_code or s.status.value}"
+            for s in report.sources
+        )
+        table.add_row(
+            loc.name,
+            _status_style(report.overall_status),
+            f"{report.weighted_rating:.2f}" if report.weighted_rating is not None else "-",
+            f"{fetched} / {inserted} / {updated}",
+            notes or "-",
+        )
+    console.print(table)

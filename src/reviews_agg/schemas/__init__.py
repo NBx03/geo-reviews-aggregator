@@ -18,6 +18,7 @@ from reviews_agg.schemas.domain import (
     ReviewHistoryItem,
     ReviewPhoto,
     SnapshotDelta,
+    SourceComparisonRow,
     SourceMetadata,
     SourceSyncReport,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "ReviewHistoryItem",
     "ReviewPhoto",
     "SnapshotDelta",
+    "SourceComparisonRow",
     "SourceMetadata",
     "SourceSyncReport",
 ]

@@ -1260,3 +1260,102 @@ async def test_streaming_resumes_by_backfill_cursor(session_factory) -> None:
             assert db_source.backfill_completed is True
     finally:
         await _cleanup_org(session_factory, org_name)
+
+
+async def test_add_source_to_location_computes_geo_mismatch_warnings(session_factory) -> None:
+    from reviews_agg.db.models import Location, ProviderType
+    from reviews_agg.repositories import get_location_with_sources
+
+    org_name = "Test Org Add Source Geo"
+    service = SyncService(session_factory, geo_threshold_meters=400.0)
+
+    try:
+        location, _ = await service.add_location_with_urls(
+            org_name,
+            "Точка Мультисорс",
+            ["https://2gis.ru/novosibirsk/firm/70000001097251498/82.942606,55.010652"],
+        )
+
+        # ~600m north of 55.010652
+        google_url = (
+            "https://www.google.com/maps/place/Test/@55.0160,82.9426,17z/"
+            "data=!3m1!4b1!4m6!3m5!1s0x42df0001:0x0002!8m2!3d55.01605!4d82.942606"
+        )
+        added_source, warnings = await service.add_source_to_location(location.id, google_url)
+        assert added_source.provider == ProviderType.GOOGLE
+        assert len(warnings) == 1
+        assert warnings[0].code == "GEO_MISMATCH"
+        assert warnings[0].distance_meters > 400.0
+
+        async with session_factory() as session:
+            refreshed = await get_location_with_sources(session, location.id)
+            assert isinstance(refreshed, Location)
+            assert len(refreshed.sources) == 2
+            assert len(refreshed.validation_warnings) == 1
+            assert refreshed.validation_warnings[0]["code"] == "GEO_MISMATCH"
+    finally:
+        await _cleanup_org(session_factory, org_name)
+
+
+async def test_sync_organization_only_unsynced(session_factory) -> None:
+    from decimal import Decimal
+
+    from reviews_agg.db.models import ProviderType, SyncMode, SyncStatus
+    from reviews_agg.providers.base import BaseReviewProvider
+    from reviews_agg.schemas.domain import NormalizedSummary, ProviderFetchResult
+
+    org_name = "Test Org Sync Only Unsynced"
+
+    class _SimpleProvider(BaseReviewProvider):
+        async def fetch(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            since_dt=None,
+            max_reviews=None,
+        ) -> ProviderFetchResult:
+            return ProviderFetchResult(
+                summary=NormalizedSummary(
+                    provider=ProviderType.TWOGIS,
+                    external_place_id=external_place_id,
+                    rating=Decimal("4.7"),
+                    ratings_count=10,
+                    reviews_count=1,
+                ),
+                reviews=[_build_test_review(f"rev-{external_place_id}")],
+            )
+
+    service = SyncService(session_factory, providers={ProviderType.TWOGIS: _SimpleProvider()})
+
+    try:
+        loc_a, _ = await service.add_location_with_urls(
+            org_name,
+            "Филиал А",
+            ["https://2gis.ru/firm/70000001099980001"],
+        )
+        loc_b, _ = await service.add_location_with_urls(
+            org_name,
+            "Филиал Б",
+            ["https://2gis.ru/firm/70000001099980002"],
+        )
+
+        # Sync only Branch A first
+        await service.sync_location(loc_a.id, mode=SyncMode.FULL)
+
+        # sync_organization(..., only_unsynced=True) must sync only Branch B
+        org_results = await service.sync_organization(
+            org_name,
+            mode=SyncMode.DELTA,
+            only_unsynced=True,
+        )
+        assert len(org_results) == 1
+        synced_loc, report = org_results[0]
+        assert synced_loc.id == loc_b.id
+        assert report.overall_status == SyncStatus.SUCCESS
+
+        # Second call with only_unsynced=True should find nothing left to sync
+        empty_results = await service.sync_organization(org_name, only_unsynced=True)
+        assert empty_results == []
+    finally:
+        await _cleanup_org(session_factory, org_name)

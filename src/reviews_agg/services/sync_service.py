@@ -10,7 +10,7 @@ from uuid import UUID
 
 import httpx
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from reviews_agg.config import settings
@@ -34,6 +34,7 @@ from reviews_agg.repositories import (
     get_latest_review_timestamp,
     get_location_with_sources,
     get_or_create_organization,
+    get_organization_with_locations,
     list_reviews,
     mark_missing_reviews_deleted,
     update_location_aggregates,
@@ -175,6 +176,95 @@ class SyncService:
                 ]
 
         return location, sources
+
+    async def add_source_to_location(
+        self,
+        location_id: UUID,
+        url: str,
+    ) -> tuple[LocationSource, list[GeoWarning]]:
+        """Resolve a map URL, attach or update the source, and refresh geo warnings."""
+        async with self.session_factory() as session:
+            existing = await get_location_with_sources(session, location_id)
+            if existing is None:
+                raise ValueError(f"Location {location_id} was not found.")
+
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=settings.DEFAULT_REQUEST_TIMEOUT_SEC,
+        ) as client:
+            resolved = await resolve_url(url, client=client)
+
+        async with self.session_factory() as session:
+            async with session.begin():
+                source = await upsert_location_source(session, location_id, resolved)
+                all_sources = list(
+                    (
+                        await session.execute(
+                            select(LocationSource).where(LocationSource.location_id == location_id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                coords_by_provider = {
+                    src.provider: (src.latitude, src.longitude)
+                    for src in all_sources
+                    if src.latitude is not None and src.longitude is not None
+                }
+                warnings = check_geo_mismatch(coords_by_provider, self.geo_threshold_meters)
+                await session.execute(
+                    update(Location)
+                    .where(Location.id == location_id)
+                    .values(
+                        validation_warnings=[w.model_dump(mode="json") for w in warnings],
+                    )
+                )
+
+        return source, warnings
+
+    async def sync_organization(
+        self,
+        org_identifier: str,
+        *,
+        providers: Sequence[ProviderType] | None = None,
+        mode: SyncMode = SyncMode.DELTA,
+        max_reviews: int | None = None,
+        time_budget_sec: float | None = None,
+        only_unsynced: bool = False,
+    ) -> list[tuple[Location, LocationSyncReport]]:
+        """Sequentially sync all (or only unsynced) branches of an organization."""
+        async with self.session_factory() as session:
+            org = await get_organization_with_locations(session, org_identifier)
+            if org is None:
+                raise ValueError(f"Organization '{org_identifier}' was not found.")
+
+            selected_providers = set(providers) if providers else None
+            target_locations: list[Location] = []
+            for loc in sorted(org.locations, key=lambda item: item.name):
+                relevant_sources = [
+                    src
+                    for src in loc.sources
+                    if selected_providers is None or src.provider in selected_providers
+                ]
+                if not relevant_sources:
+                    continue
+                if only_unsynced and not any(
+                    src.last_synced_at is None for src in relevant_sources
+                ):
+                    continue
+                target_locations.append(loc)
+
+        results: list[tuple[Location, LocationSyncReport]] = []
+        for loc in target_locations:
+            report = await self.sync_location(
+                loc.id,
+                providers=providers,
+                mode=mode,
+                max_reviews=max_reviews,
+                time_budget_sec=time_budget_sec,
+            )
+            results.append((loc, report))
+        return results
 
     async def sync_location(
         self,

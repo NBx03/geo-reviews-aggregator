@@ -27,6 +27,7 @@ from reviews_agg.schemas.domain import (
     ReviewFact,
     ReviewHistoryItem,
     SnapshotDelta,
+    SourceComparisonRow,
     SourceMetadata,
 )
 from reviews_agg.services.rating import calculate_weighted_rating
@@ -86,8 +87,9 @@ class AnalyticsService:
             emojis: dict[str, int] = {}
             dynamics: dict[ProviderType, SnapshotDelta] = {}
             backfill_status: dict[ProviderType, dict[str, Any]] = {}
+            source_rows: list[SourceComparisonRow] = []
 
-            for source in location.sources:
+            for source in sorted(location.sources, key=lambda s: s.provider.value):
                 breakdown = source.rating_breakdown or {}
                 for star in (5, 4, 3, 2, 1):
                     rating_totals[star] += int(breakdown.get(str(star), 0) or 0)
@@ -118,6 +120,42 @@ class AnalyticsService:
                             existing.total_count += fact.total_count
                     for emoji_key, emoji_count in meta.emojis.items():
                         emojis[emoji_key] = emojis.get(emoji_key, 0) + int(emoji_count)
+
+                extra = meta.extra if meta is not None else {}
+                raw_sub_ratings = extra.get("sub_ratings_avg")
+                sub_ratings_avg = (
+                    {
+                        str(k): float(v)
+                        for k, v in raw_sub_ratings.items()
+                        if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    }
+                    if isinstance(raw_sub_ratings, dict)
+                    else {}
+                )
+                limited_view = bool(extra.get("limited_view", False))
+                limited_view_reason = (
+                    str(extra["limited_view_reason"]) if extra.get("limited_view_reason") else None
+                )
+                source_rows.append(
+                    SourceComparisonRow(
+                        provider=source.provider,
+                        rating=source.rating,
+                        ratings_count=source.ratings_count,
+                        reviews_count=source.reviews_count,
+                        average_check_rub=meta.average_check_rub if meta is not None else None,
+                        average_check_text=meta.average_check_text if meta is not None else None,
+                        sub_ratings_avg=sub_ratings_avg,
+                        limited_view=limited_view,
+                        limited_view_reason=limited_view_reason,
+                        backfill_completed=source.backfill_completed,
+                        backfill_offset=source.backfill_offset,
+                        has_cursor=bool(source.backfill_cursor),
+                        last_sync_status=(
+                            source.last_sync_status.value if source.last_sync_status else None
+                        ),
+                        last_synced_at=source.last_synced_at,
+                    )
+                )
 
                 backfill_status[source.provider] = {
                     "completed": source.backfill_completed,
@@ -236,6 +274,7 @@ class AnalyticsService:
                 deleted_reviews_count=deleted_reviews_count,
                 recent_history=recent_history,
                 backfill_status=backfill_status,
+                sources=source_rows,
             )
 
     async def get_organization_summary(self, org_identifier: str) -> OrganizationSummary:
@@ -260,6 +299,9 @@ class AnalyticsService:
 
             branches: list[BranchComparisonRow] = []
             for loc in locations:
+                is_synced = bool(loc.sources) and not all(
+                    src.last_synced_at is None for src in loc.sources
+                )
                 branches.append(
                     BranchComparisonRow(
                         location_id=loc.id,
@@ -272,6 +314,7 @@ class AnalyticsService:
                         unanswered_negative_count=unanswered_by_loc.get(loc.id, 0),
                         providers=[src.provider for src in loc.sources],
                         warnings_count=len(loc.validation_warnings or []),
+                        is_synced=is_synced,
                     )
                 )
 
