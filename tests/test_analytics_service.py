@@ -370,3 +370,73 @@ async def test_location_insights_sources_comparison_and_unsynced_branch_flag(
         assert by_branch_id[loc_unsynced.id].is_synced is False
     finally:
         await _cleanup_org(session_factory, org_name)
+
+
+async def test_location_insights_merges_facts_across_2gis_and_yandex(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    org_name = "Test Merged Facts Insights Org"
+    twogis_id = "70000001099883333"
+    yandex_id = "67009334699"
+
+    p_2gis = _MutableAnalyticsProvider(twogis_id)
+    p_2gis.summary = NormalizedSummary(
+        provider=ProviderType.TWOGIS,
+        external_place_id=twogis_id,
+        rating=Decimal("4.8"),
+        ratings_count=200,
+        reviews_count=50,
+        metadata=SourceMetadata(
+            facts=[
+                ReviewFact(name="еда", positive_count=0, negative_count=0, total_count=0),
+                ReviewFact(name="обслуживание", positive_count=0, negative_count=0, total_count=0),
+            ]
+        ),
+    )
+    p_2gis.reviews = [_review("tg-m1", 5, "Норм")]
+
+    p_yandex = _MutableAnalyticsProvider(yandex_id)
+    p_yandex.summary = NormalizedSummary(
+        provider=ProviderType.YANDEX,
+        external_place_id=yandex_id,
+        rating=Decimal("4.8"),
+        ratings_count=459,
+        reviews_count=198,
+        metadata=SourceMetadata(
+            facts=[
+                ReviewFact(name="Еда", positive_count=127, negative_count=36, total_count=169),
+                ReviewFact(name="Доставка", positive_count=30, negative_count=5, total_count=35),
+            ],
+            extra={"history_capped": True, "history_cap_limit": 600},
+        ),
+    )
+    p_yandex.reviews = [_review("ya-m1", 5, "Отлично")]
+
+    sync_service = SyncService(
+        session_factory,
+        providers={ProviderType.TWOGIS: p_2gis, ProviderType.YANDEX: p_yandex},
+    )
+    analytics = AnalyticsService(session_factory)
+
+    try:
+        loc, _ = await sync_service.add_location_with_urls(
+            org_name,
+            "Суши Тест",
+            [
+                f"https://2gis.ru/firm/{twogis_id}",
+                f"https://yandex.ru/maps/org/sushi_vostok/{yandex_id}/?ll=82.960539%2C55.011985&z=15",
+            ],
+        )
+        await sync_service.sync_location(loc.id, mode=SyncMode.FULL)
+
+        insights = await analytics.get_location_insights(loc.id)
+        assert [f.name for f in insights.facts] == ["Еда", "Доставка", "обслуживание"]
+        assert insights.facts[0].positive_count == 127
+        assert insights.facts[0].negative_count == 36
+        assert insights.facts[0].total_count == 169
+
+        by_provider = {row.provider: row for row in insights.sources}
+        assert by_provider[ProviderType.YANDEX].history_capped is True
+        assert by_provider[ProviderType.YANDEX].history_cap_limit == 600
+    finally:
+        await _cleanup_org(session_factory, org_name)

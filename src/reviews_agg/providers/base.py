@@ -79,6 +79,8 @@ class ReviewPage(BaseModel):
     reached_since_cutoff: bool = False
     next_cursor: str | None = None
     limited_view: bool = False
+    source_capped: bool = False
+    source_cap_reason: str | None = None
 
 
 class BaseReviewProvider(ABC):

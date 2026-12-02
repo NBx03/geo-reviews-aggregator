@@ -600,6 +600,13 @@ def doctor_cmd() -> None:
 
         _, channel_desc = _resolve_google_channel()
         rows.append(("Google Browser Channel", "[green]OK[/green]", channel_desc))
+        rows.append(
+            (
+                "Yandex Maps Provider",
+                "[green]OK[/green]",
+                "Playwright Chromium + fetchReviews replay ready",
+            )
+        )
 
         try:
             from reviews_agg.providers import TwoGisProvider
@@ -855,11 +862,13 @@ def insights_cmd(
             )
             backfill_str = "done" if src.backfill_completed else f"offset={src.backfill_offset}"
             sync_str = f"{src.last_sync_status or 'not synced'} | {backfill_str}"
-            notes_str = (
-                "[yellow]Limited View (run: reviews-agg auth google)[/yellow]"
-                if src.limited_view
-                else "-"
-            )
+            notes_parts: list[str] = []
+            if src.limited_view:
+                notes_parts.append("[yellow]Limited View (run: reviews-agg auth google)[/yellow]")
+            if src.history_capped:
+                cap_val = src.history_cap_limit or 600
+                notes_parts.append(f"[yellow]Capped at {cap_val} reviews[/yellow]")
+            notes_str = "; ".join(notes_parts) if notes_parts else "-"
             src_table.add_row(
                 src.provider.value,
                 f"{src.rating:.2f}" if src.rating is not None else "-",

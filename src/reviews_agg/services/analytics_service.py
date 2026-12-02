@@ -111,10 +111,15 @@ class AnalyticsService:
                     if ai_summary is None and meta.ai_summary is not None:
                         ai_summary = meta.ai_summary
                     for fact in meta.facts:
-                        existing = facts_by_name.get(fact.name)
+                        norm_key = fact.name.strip().lower()
+                        if not norm_key:
+                            continue
+                        existing = facts_by_name.get(norm_key)
                         if existing is None:
-                            facts_by_name[fact.name] = fact.model_copy()
+                            facts_by_name[norm_key] = fact.model_copy()
                         else:
+                            if existing.name.islower() and not fact.name.islower():
+                                existing.name = fact.name.strip()
                             existing.positive_count += fact.positive_count
                             existing.negative_count += fact.negative_count
                             existing.total_count += fact.total_count
@@ -136,6 +141,13 @@ class AnalyticsService:
                 limited_view_reason = (
                     str(extra["limited_view_reason"]) if extra.get("limited_view_reason") else None
                 )
+                history_capped = bool(extra.get("history_capped", False))
+                raw_cap_limit = extra.get("history_cap_limit")
+                history_cap_limit = (
+                    int(raw_cap_limit)
+                    if isinstance(raw_cap_limit, int) and not isinstance(raw_cap_limit, bool)
+                    else None
+                )
                 source_rows.append(
                     SourceComparisonRow(
                         provider=source.provider,
@@ -147,6 +159,8 @@ class AnalyticsService:
                         sub_ratings_avg=sub_ratings_avg,
                         limited_view=limited_view,
                         limited_view_reason=limited_view_reason,
+                        history_capped=history_capped,
+                        history_cap_limit=history_cap_limit,
                         backfill_completed=source.backfill_completed,
                         backfill_offset=source.backfill_offset,
                         has_cursor=bool(source.backfill_cursor),
@@ -266,7 +280,10 @@ class AnalyticsService:
                 branch_count_at_source=branch_count_at_source,
                 ai_summary=ai_summary,
                 rating_distribution=rating_distribution,
-                facts=list(facts_by_name.values()),
+                facts=sorted(
+                    facts_by_name.values(),
+                    key=lambda f: (-f.total_count, -f.positive_count, f.name.lower()),
+                ),
                 emojis=emojis,
                 dynamics=dynamics,
                 unanswered_negative_count=unanswered_negative_count,

@@ -1545,3 +1545,131 @@ async def test_google_max_reviews_preserves_backfill_cursor_and_resumes(session_
         assert s2.updated == 0
     finally:
         await _cleanup_org(session_factory, org_name)
+
+
+async def test_yandex_source_capped_prevents_false_soft_delete(session_factory) -> None:
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from reviews_agg.db.models import (
+        LocationSource,
+        ProviderType,
+        Review,
+        SyncMode,
+        SyncStatus,
+    )
+    from reviews_agg.providers.base import BaseReviewProvider, ReviewPage
+    from reviews_agg.repositories import list_source_snapshots
+    from reviews_agg.schemas.domain import NormalizedSummary, ProviderFetchResult, SourceMetadata
+
+    org_name = "Test Org Yandex Offset Cap"
+    oid = "209669242317"
+    summary = NormalizedSummary(
+        provider=ProviderType.YANDEX,
+        external_place_id=oid,
+        canonical_url=f"https://yandex.ru/maps/org/syrovarnya/{oid}/",
+        rating=Decimal("5.00"),
+        ratings_count=7066,
+        reviews_count=2718,
+        metadata=SourceMetadata(extra={"history_capped": True, "history_cap_limit": 600}),
+    )
+
+    class _CappedYandexProvider(BaseReviewProvider):
+        supports_streaming = True
+
+        def __init__(self) -> None:
+            self.pages: list[ReviewPage] = []
+
+        async def iter_pages(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            start_offset: int = 0,
+            start_cursor: str | None = None,
+            since_dt=None,
+            max_reviews=None,
+        ):
+            for page in self.pages:
+                yield page
+
+        async def fetch(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            since_dt=None,
+            max_reviews=None,
+        ) -> ProviderFetchResult:
+            return ProviderFetchResult(summary=summary, reviews=[])
+
+    provider = _CappedYandexProvider()
+    provider.pages = [
+        ReviewPage(
+            reviews=[_build_test_review(f"y{i}") for i in range(1, 11)],
+            offset=0,
+            next_offset=10,
+            has_more=False,
+            summary=summary,
+        )
+    ]
+    service = SyncService(session_factory, providers={ProviderType.YANDEX: provider})
+
+    try:
+        location, sources = await service.add_location_with_urls(
+            org_name,
+            "Сыроварня",
+            [f"https://yandex.ru/maps/org/syrovarnya/{oid}/?ll=82.904440%2C55.029952&z=16"],
+        )
+        source_id = sources[0].id
+
+        seed_report = await service.sync_location(location.id, mode=SyncMode.FULL)
+        assert seed_report.sources[0].status == SyncStatus.SUCCESS
+
+        # Next FULL sync hits Yandex 600-offset cap -> must NOT delete y6..y10!
+        provider.pages = [
+            ReviewPage(
+                reviews=[_build_test_review(f"y{i}") for i in range(1, 6)],
+                offset=0,
+                next_offset=5,
+                has_more=False,
+                summary=summary,
+                source_capped=True,
+                source_cap_reason="yandex_offset_limit_600",
+            )
+        ]
+        cap_report = await service.sync_location(location.id, mode=SyncMode.FULL)
+        src_report = cap_report.sources[0]
+        assert src_report.status == SyncStatus.PARTIAL
+        assert src_report.stop_reason == "yandex_offset_limit_600"
+        assert src_report.error_code == "SOURCE_OFFSET_LIMIT"
+        assert src_report.deleted == 0
+        assert src_report.backfill_completed is True
+        assert src_report.backfill_offset == 0
+
+        async with session_factory() as session:
+            active_ids = list(
+                (
+                    await session.execute(
+                        select(Review.external_review_id).where(
+                            Review.location_source_id == source_id,
+                            Review.is_deleted_at_source.is_(False),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(active_ids) == 10
+
+            db_source = await session.get(LocationSource, source_id)
+            assert db_source is not None
+            assert db_source.backfill_completed is True
+            assert db_source.backfill_offset == 0
+            assert db_source.backfill_cursor is None
+
+            snapshots = await list_source_snapshots(session, source_id)
+            assert len(snapshots) == 2
+    finally:
+        await _cleanup_org(session_factory, org_name)

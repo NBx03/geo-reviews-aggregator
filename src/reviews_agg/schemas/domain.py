@@ -246,6 +246,8 @@ class SourceComparisonRow(BaseModel):
     sub_ratings_avg: dict[str, float] = Field(default_factory=dict)
     limited_view: bool = False
     limited_view_reason: str | None = None
+    history_capped: bool = False
+    history_cap_limit: int | None = None
     backfill_completed: bool = False
     backfill_offset: int = 0
     has_cursor: bool = False

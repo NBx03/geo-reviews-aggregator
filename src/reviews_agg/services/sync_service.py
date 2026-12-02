@@ -486,6 +486,8 @@ class SyncService:
         reached_since_cutoff = False
         timed_out_budget = False
         limited_view_hit = False
+        source_capped_hit = False
+        source_cap_reason: str | None = None
 
         try:
             async for page in provider_impl.iter_pages(
@@ -526,6 +528,10 @@ class SyncService:
                 last_next_cursor = page.next_cursor
                 reached_since_cutoff = reached_since_cutoff or page.reached_since_cutoff
                 limited_view_hit = limited_view_hit or page.limited_view
+                if page.source_capped:
+                    source_capped_hit = True
+                    if page.source_cap_reason:
+                        source_cap_reason = page.source_cap_reason
 
                 if (
                     time_budget_sec is not None
@@ -549,6 +555,17 @@ class SyncService:
                 final_backfill_completed = False
                 final_backfill_offset = source.backfill_offset
                 final_backfill_cursor = source.backfill_cursor
+            elif source_capped_hit:
+                status = SyncStatus.PARTIAL
+                stop_reason = source_cap_reason or "yandex_offset_limit_600"
+                error_code = "SOURCE_OFFSET_LIMIT"
+                error_message = (
+                    "Yandex Maps caps pagination at 600 reviews per ranking; "
+                    "newer reviews synced and soft-delete skipped"
+                )
+                final_backfill_completed = True
+                final_backfill_offset = 0
+                final_backfill_cursor = None
             elif timed_out_budget:
                 status = SyncStatus.PARTIAL
                 stop_reason = "time_budget_exceeded"
@@ -602,6 +619,7 @@ class SyncService:
                         mode == SyncMode.FULL
                         and stop_reason == "completed"
                         and not limited_view_hit
+                        and not source_capped_hit
                     ):
                         deleted_count = await mark_missing_reviews_deleted(
                             session,

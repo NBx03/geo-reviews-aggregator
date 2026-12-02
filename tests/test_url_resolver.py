@@ -132,21 +132,57 @@ class TestParseCanonicalUrl:
         assert resolved.longitude == pytest.approx(83.098765)
 
     @pytest.mark.parametrize(
-        ("url", "expected_id"),
+        ("url", "expected_id", "expected_lat", "expected_lon"),
         [
-            ("https://yandex.ru/maps/org/skuratov_coffee/1234567890/reviews/", "1234567890"),
-            ("https://yandex.com/maps/org/1234567890/", "1234567890"),
-            ("https://yandex.kz/maps/213/moscow/?ll=37.61,55.75&oid=1234567890&z=16", "1234567890"),
-            ("https://yandex.by/maps/org/cafe/987654321/", "987654321"),
+            (
+                "https://yandex.ru/maps/org/skuratov_coffee/1234567890/reviews/",
+                "1234567890",
+                None,
+                None,
+            ),
+            (
+                "https://yandex.com/maps/org/1234567890/",
+                "1234567890",
+                None,
+                None,
+            ),
+            (
+                "https://yandex.kz/maps/213/moscow/?ll=37.61,55.75&oid=1234567890&z=16",
+                "1234567890",
+                55.75,
+                37.61,
+            ),
+            (
+                "https://yandex.by/maps/org/cafe/987654321/",
+                "987654321",
+                None,
+                None,
+            ),
+            (
+                "https://yandex.ru/maps/org/sushi_vostok/67009334690/?ll=82.960539%2C55.011985&z=15",
+                "67009334690",
+                55.011985,
+                82.960539,
+            ),
         ],
     )
-    def test_yandex_canonical_variants(self, url: str, expected_id: str) -> None:
+    def test_yandex_canonical_variants(
+        self,
+        url: str,
+        expected_id: str,
+        expected_lat: float | None,
+        expected_lon: float | None,
+    ) -> None:
         resolved = parse_canonical_url(url)
 
         assert resolved.provider == ProviderType.YANDEX
         assert resolved.external_place_id == expected_id
-        assert resolved.latitude is None
-        assert resolved.longitude is None
+        assert resolved.latitude == (
+            pytest.approx(expected_lat) if expected_lat is not None else None
+        )
+        assert resolved.longitude == (
+            pytest.approx(expected_lon) if expected_lon is not None else None
+        )
 
     @pytest.mark.parametrize(
         "bad_url",
@@ -259,3 +295,33 @@ class TestShortUrlDetectionAndResolution:
                 await resolve_url("https://maps.app.goo.gl/unavailable", client=client)
 
         assert exc_info.value.code == "URL_RESOLUTION_FAILED"
+
+    async def test_yandex_short_url_403_falls_back_to_playwright(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from reviews_agg.providers import url_resolver
+
+        short_url = "https://yandex.ru/maps/-/CXwENFLh"
+        expanded = (
+            "https://yandex.ru/maps/org/sushi_vostok/67009334690/"
+            "?ll=82.960539%2C55.011985&utm_source=share&z=15"
+        )
+
+        async def _fake_pw(url: str, *, timeout_sec: float) -> str:
+            assert url == short_url
+            return expanded
+
+        monkeypatch.setattr(url_resolver, "_expand_yandex_short_url_playwright", _fake_pw)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(403, request=request)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            resolved = await resolve_url(short_url, client=client)
+
+        assert resolved.provider == ProviderType.YANDEX
+        assert resolved.external_place_id == "67009334690"
+        assert resolved.latitude == pytest.approx(55.011985)
+        assert resolved.longitude == pytest.approx(82.960539)

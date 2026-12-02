@@ -1,5 +1,6 @@
 """URL validation, short-link expansion, and canonical parser for map providers."""
 
+import contextlib
 import re
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlunparse
 
@@ -65,6 +66,7 @@ def build_google_place_url(
 
 _YANDEX_HOSTS = frozenset({"yandex.ru", "yandex.com", "yandex.by", "yandex.kz"})
 _YANDEX_ORG_RE = re.compile(r"/org/(?:[^/]+/)?(\d+)")
+_YANDEX_LL_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 
 
 def _normalize_host(netloc: str) -> str:
@@ -104,6 +106,57 @@ def is_short_url(url: str) -> bool:
     return False
 
 
+def _is_yandex_short_url(url: str) -> bool:
+    _, host = _validate_http_url(url)
+    path = urlparse(url).path
+    if host == "ya.cc":
+        return True
+    base_yandex_host = host.removeprefix("maps.")
+    return base_yandex_host in _YANDEX_HOSTS and (path.startswith("/maps/-/") or path == "/maps/-")
+
+
+async def _expand_yandex_short_url_playwright(url: str, *, timeout_sec: float) -> str:
+    """Resolve a Yandex Maps short link via headless Chromium when httpx hits 403/captcha."""
+    from playwright.async_api import async_playwright
+
+    timeout_ms = max(5000, int(timeout_sec * 1000))
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        try:
+            context = await browser.new_context(
+                user_agent=DEFAULT_USER_AGENT,
+                locale="ru-RU",
+            )
+            page = await context.new_page()
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            if "/maps/-" in page.url:
+                with contextlib.suppress(Exception):
+                    await page.wait_for_url(lambda u: "/maps/-" not in u, timeout=5000)
+            final_url = page.url
+            status = response.status if response is not None else None
+            if (
+                "showcaptcha" in final_url
+                or is_short_url(final_url)
+                or (status is not None and status >= 400)
+            ):
+                raise UrlResolutionError(
+                    f"Failed to expand Yandex short URL {url!r} via Playwright "
+                    f"(status={status}, url={final_url!r})."
+                )
+            return final_url
+        except UrlResolutionError:
+            raise
+        except Exception as exc:
+            raise UrlResolutionError(
+                f"Failed to expand Yandex short URL {url!r} via Playwright: {exc}"
+            ) from exc
+        finally:
+            await browser.close()
+
+
 async def expand_short_url(
     url: str,
     *,
@@ -116,6 +169,7 @@ async def expand_short_url(
         timeout_sec if timeout_sec is not None else settings.DEFAULT_REQUEST_TIMEOUT_SEC
     )
     headers = {"User-Agent": DEFAULT_USER_AGENT}
+    is_yandex_short = _is_yandex_short_url(cleaned)
 
     try:
         if client is not None:
@@ -126,15 +180,27 @@ async def expand_short_url(
                 follow_redirects=True,
             ) as response:
                 response.raise_for_status()
-                return str(response.url)
+                final_url = str(response.url)
+        else:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=effective_timeout,
+            ) as owned_client:
+                async with owned_client.stream("GET", cleaned, headers=headers) as response:
+                    response.raise_for_status()
+                    final_url = str(response.url)
 
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=effective_timeout,
-        ) as owned_client:
-            async with owned_client.stream("GET", cleaned, headers=headers) as response:
-                response.raise_for_status()
-                return str(response.url)
+        if is_yandex_short and ("showcaptcha" in final_url or is_short_url(final_url)):
+            return await _expand_yandex_short_url_playwright(
+                cleaned, timeout_sec=effective_timeout
+            )
+        return final_url
+    except httpx.HTTPStatusError as exc:
+        if is_yandex_short and exc.response.status_code in {403, 429}:
+            return await _expand_yandex_short_url_playwright(
+                cleaned, timeout_sec=effective_timeout
+            )
+        raise UrlResolutionError(f"Failed to expand short URL {cleaned!r}: {exc}") from exc
     except httpx.HTTPError as exc:
         raise UrlResolutionError(f"Failed to expand short URL {cleaned!r}: {exc}") from exc
 
@@ -233,11 +299,22 @@ def _parse_yandex(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
             f"Could not extract Yandex Maps organization ID from URL: {canonical_url!r}"
         )
 
+    latitude: float | None = None
+    longitude: float | None = None
+    for ll_candidate in query_params.get("ll", []):
+        ll_match = _YANDEX_LL_RE.match(ll_candidate)
+        if ll_match:
+            longitude = float(ll_match.group(1))
+            latitude = float(ll_match.group(2))
+            break
+
     return ResolvedLocationUrl(
         provider=ProviderType.YANDEX,
         raw_url=raw_url,
         canonical_url=canonical_url,
         external_place_id=org_id,
+        latitude=latitude,
+        longitude=longitude,
     )
 
 
