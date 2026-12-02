@@ -19,6 +19,7 @@ from sqlalchemy import (
     Float,
     Integer,
     and_,
+    case,
     cast,
     delete,
     exists,
@@ -409,8 +410,12 @@ class ReviewQueryService:
             sub_val_text = Review.raw_payload["extracted_details"]["sub_ratings"][aspect].astext
             clauses.append(sub_val_text.is_not(None))
             if filters.min_sub_rating is not None or filters.max_sub_rating is not None:
-                clauses.append(sub_val_text.op("~")(r"^[0-9]+(\.[0-9]+)?$"))
-                sub_val_num = cast(sub_val_text, Float)
+                numeric_re = r"^[0-9]{1,6}(\.[0-9]{1,6})?$"
+                sub_val_num = case(
+                    (sub_val_text.op("~")(numeric_re), cast(sub_val_text, Float)),
+                    else_=None,
+                )
+                clauses.append(sub_val_num.is_not(None))
                 if filters.min_sub_rating is not None:
                     clauses.append(sub_val_num >= float(filters.min_sub_rating))
                 if filters.max_sub_rating is not None:
@@ -456,9 +461,15 @@ class ReviewQueryService:
                     ~_ilike_contains(_SUBPROVIDER_EXPR, str(val)),
                 )
             if op == "in":
-                return col.in_([str(item).strip().lower() for item in val])
+                return and_(
+                    _SUBPROVIDER_EXPR.is_not(None),
+                    col.in_([str(item).strip().lower() for item in val]),
+                )
             if op == "eq":
-                return col == str(val).strip().lower()
+                return and_(
+                    _SUBPROVIDER_EXPR.is_not(None),
+                    col == str(val).strip().lower(),
+                )
             if op == "ne":
                 return or_(_SUBPROVIDER_EXPR.is_(None), col != str(val).strip().lower())
 
@@ -487,11 +498,15 @@ class ReviewQueryService:
 
         converted = self._coerce_condition_value(field, op, val)
         if op == "eq":
-            return col == converted
+            return and_(col.is_not(None), col == converted) if is_nullable else (col == converted)
         if op == "ne":
             return or_(col.is_(None), col != converted) if is_nullable else (col != converted)
         if op == "in":
-            return col.in_(converted)
+            return (
+                and_(col.is_not(None), col.in_(converted))
+                if is_nullable
+                else col.in_(converted)
+            )
         if op == "gt":
             return col > converted
         if op == "gte":

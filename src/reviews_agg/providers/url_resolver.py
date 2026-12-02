@@ -212,6 +212,8 @@ def _parse_2gis(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
     match = _TWOGIS_FIRM_RE.search(unquoted_path)
     if not match:
         raise InvalidUrlError(f"Could not extract 2GIS firm ID from URL: {canonical_url!r}")
+    if len(match.group(1)) > 255:
+        raise InvalidUrlError("2GIS firm ID exceeds maximum length of 255 characters.")
 
     latitude: float | None = None
     longitude: float | None = None
@@ -262,6 +264,8 @@ def _parse_google(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
 
     if place_id is None:
         raise InvalidUrlError(f"Could not extract Google Maps place ID from URL: {canonical_url!r}")
+    if len(place_id) > 255:
+        raise InvalidUrlError("Google Maps place ID exceeds maximum length of 255 characters.")
 
     latitude: float | None = None
     longitude: float | None = None
@@ -319,6 +323,10 @@ def _parse_yandex(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
     if org_id is None:
         raise InvalidUrlError(
             f"Could not extract Yandex Maps organization ID from URL: {canonical_url!r}"
+        )
+    if len(org_id) > 255:
+        raise InvalidUrlError(
+            "Yandex Maps organization ID exceeds maximum length of 255 characters."
         )
 
     latitude: float | None = None

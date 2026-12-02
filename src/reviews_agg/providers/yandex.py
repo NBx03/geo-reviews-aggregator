@@ -204,7 +204,7 @@ def parse_yandex_state_view(html_or_json: str | dict[str, Any]) -> NormalizedSum
     rating_data = item.get("ratingData") if isinstance(item.get("ratingData"), dict) else {}
     rating: Decimal | None = None
     raw_rating = rating_data.get("ratingValue")
-    if isinstance(raw_rating, (int, float)) and not isinstance(raw_rating, bool):
+    if isinstance(raw_rating, (int, float)) and not isinstance(raw_rating, bool) and raw_rating > 0:
         try:
             rating = Decimal(str(raw_rating)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         except InvalidOperation as exc:

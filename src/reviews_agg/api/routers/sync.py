@@ -15,6 +15,7 @@ from reviews_agg.api.dependencies import (
 from reviews_agg.api.sync_guard import SyncConcurrencyGuard, SyncLockLease
 from reviews_agg.db.models import ProviderType, SyncStatus
 from reviews_agg.schemas.api import (
+    MAX_PG_INT32,
     OrganizationBranchSyncResult,
     OrganizationSyncResponse,
     SyncLocationRequest,
@@ -282,7 +283,7 @@ async def list_sync_runs(
         SyncStatus | None, Query(alias="status", description="Filter by sync status.")
     ] = None,
     limit: Annotated[int, Query(ge=1, le=500, description="Page size.")] = 50,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset.")] = 0,
+    offset: Annotated[int, Query(ge=0, le=MAX_PG_INT32, description="Pagination offset.")] = 0,
 ) -> SyncRunListResponse:
     items, total = await query_service.list_sync_runs(
         location_id=location_id,

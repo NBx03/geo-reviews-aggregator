@@ -1,8 +1,10 @@
 """FastAPI application factory, middleware, lifespan, and unified error handlers."""
 
+import json
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.encoders import jsonable_encoder
@@ -178,6 +180,36 @@ def _parse_cors_origins(raw_origins: str) -> list[str]:
     return origins or ["*"]
 
 
+def _contains_nul_in_json(value: Any) -> bool:
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, list):
+        return any(_contains_nul_in_json(item) for item in value)
+    if isinstance(value, dict):
+        return any(
+            (isinstance(k, str) and "\x00" in k) or _contains_nul_in_json(v)
+            for k, v in value.items()
+        )
+    return False
+
+
+async def _request_has_nul_byte(request: Request) -> bool:
+    if "\x00" in request.url.path:
+        return True
+    if any("\x00" in k or "\x00" in v for k, v in request.query_params.multi_items()):
+        return True
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        body = await request.body()
+        if b"\x00" in body or b"\\u0000" in body.lower():
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                return b"\x00" in body
+            return _contains_nul_in_json(parsed)
+    return False
+
+
 def create_app() -> FastAPI:
     """Create and configure the Geo Reviews Aggregator FastAPI application."""
     application = FastAPI(
@@ -201,6 +233,18 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @application.middleware("http")
+    async def reject_nul_bytes(request: Request, call_next):  # type: ignore[no-untyped-def]
+        if await _request_has_nul_byte(request):
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                content={
+                    "error_code": "VALIDATION_ERROR",
+                    "detail": "NUL byte (\\x00) is not allowed in request parameters or body.",
+                },
+            )
+        return await call_next(request)
 
     @application.middleware("http")
     async def add_process_time_header(request: Request, call_next):  # type: ignore[no-untyped-def]

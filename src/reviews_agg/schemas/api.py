@@ -1,5 +1,6 @@
 """Pydantic v2 request and response schemas for the HTTP API and query service."""
 
+import math
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -67,6 +68,7 @@ DSLOperator = Literal[
 
 MAX_DSL_DEPTH = 4
 MAX_DSL_NODES = 30
+MAX_PG_INT32 = 2_147_483_647
 
 _STRING_DSL_FIELDS = {"provider", "org_name", "text", "author_name", "source_subprovider"}
 _ORDERED_DSL_FIELDS = {
@@ -283,21 +285,25 @@ class ReviewFilterParams(BaseModel):
     min_text_length: int | None = Field(
         default=None,
         ge=0,
+        le=MAX_PG_INT32,
         description="Minimum review text character length.",
     )
     max_text_length: int | None = Field(
         default=None,
         ge=0,
+        le=MAX_PG_INT32,
         description="Maximum review text character length.",
     )
     min_reply_time_hours: float | None = Field(
         default=None,
         ge=0.0,
+        allow_inf_nan=False,
         description="Minimum company reply delay in hours (official_reply_at >= published_at).",
     )
     max_reply_time_hours: float | None = Field(
         default=None,
         ge=0.0,
+        allow_inf_nan=False,
         description="Maximum company reply delay in hours (official_reply_at >= published_at).",
     )
     days_of_week: list[int] | None = Field(
@@ -331,7 +337,7 @@ class ReviewFilterParams(BaseModel):
         description="Sort direction.",
     )
     limit: int = Field(default=50, ge=1, le=500, description="Page size (1..500).")
-    offset: int = Field(default=0, ge=0, description="Pagination offset.")
+    offset: int = Field(default=0, ge=0, le=MAX_PG_INT32, description="Pagination offset.")
 
     @field_validator("ratings")
     @classmethod
@@ -373,6 +379,24 @@ class ReviewFilterParams(BaseModel):
             and self.min_reply_time_hours > self.max_reply_time_hours
         ):
             raise ValueError("min_reply_time_hours cannot exceed max_reply_time_hours.")
+        if (
+            self.date_from is not None
+            and self.date_to is not None
+            and self.date_from > self.date_to
+        ):
+            raise ValueError("date_from cannot be after date_to.")
+        if (
+            self.updated_from is not None
+            and self.updated_to is not None
+            and self.updated_from > self.updated_to
+        ):
+            raise ValueError("updated_from cannot be after updated_to.")
+        if (
+            self.reply_date_from is not None
+            and self.reply_date_to is not None
+            and self.reply_date_from > self.reply_date_to
+        ):
+            raise ValueError("reply_date_from cannot be after reply_date_to.")
         if (
             self.min_sub_rating is not None
             and self.max_sub_rating is not None
@@ -452,8 +476,14 @@ class ReviewFilterCondition(BaseModel):
             if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 5):
                 raise ValueError("Field 'rating' requires integers between 1 and 5.")
         elif self.field == "text_length":
-            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
-                raise ValueError("Field 'text_length' requires non-negative integers.")
+            if (
+                isinstance(item, bool)
+                or not isinstance(item, int)
+                or not (0 <= item <= MAX_PG_INT32)
+            ):
+                raise ValueError(
+                    f"Field 'text_length' requires integers between 0 and {MAX_PG_INT32}."
+                )
         elif self.field == "day_of_week":
             if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 7):
                 raise ValueError("Field 'day_of_week' requires integers between 1 and 7.")
@@ -461,9 +491,10 @@ class ReviewFilterCondition(BaseModel):
             if (
                 isinstance(item, bool)
                 or not isinstance(item, (int, float))
+                or not math.isfinite(float(item))
                 or float(item) < 0.0
             ):
-                raise ValueError("Field 'reply_time_hours' requires a non-negative number.")
+                raise ValueError("Field 'reply_time_hours' requires a finite non-negative number.")
         elif self.field == "location_id":
             if isinstance(item, UUID):
                 return
@@ -476,8 +507,8 @@ class ReviewFilterCondition(BaseModel):
         elif self.field == "published_at":
             _parse_bound_datetime(item, is_upper=False)
         elif self.field in _STRING_DSL_FIELDS:
-            if not isinstance(item, str):
-                raise ValueError(f"Field '{self.field}' requires a string value.")
+            if not isinstance(item, str) or "\x00" in item:
+                raise ValueError(f"Field '{self.field}' requires a valid string without NUL bytes.")
 
 
 def _validate_group_tree(group: "ReviewFilterGroup", depth: int = 1) -> int:
@@ -613,7 +644,7 @@ class ReviewSearchRequest(BaseModel):
     sort_by: ReviewSortField = Field(default="published_at", description="Sort field.")
     sort_order: SortOrder = Field(default="desc", description="Sort direction.")
     limit: int = Field(default=50, ge=1, le=500, description="Page size (1..500).")
-    offset: int = Field(default=0, ge=0, description="Pagination offset.")
+    offset: int = Field(default=0, ge=0, le=MAX_PG_INT32, description="Pagination offset.")
 
     @model_validator(mode="before")
     @classmethod
@@ -811,11 +842,13 @@ class LocationCreateRequest(BaseModel):
 
     org_name: str = Field(
         min_length=1,
+        max_length=255,
         description="Organization name (created if absent).",
         examples=["Восток Суши"],
     )
     name: str = Field(
         min_length=1,
+        max_length=255,
         description="Branch/location display name.",
         examples=["Восток Суши — Красный проспект"],
     )
@@ -829,6 +862,16 @@ class LocationCreateRequest(BaseModel):
         description="Optional street address.",
         examples=["Красный проспект, 100"],
     )
+
+    @field_validator("org_name", "name")
+    @classmethod
+    def validate_trimmed_varchar(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Value must not be empty or whitespace only.")
+        if len(cleaned) > 255:
+            raise ValueError("Value length cannot exceed 255 characters.")
+        return cleaned
 
 
 class LocationSourceCreateRequest(BaseModel):
@@ -861,11 +904,13 @@ class SyncLocationRequest(BaseModel):
     max_reviews: int | None = Field(
         default=None,
         ge=1,
+        le=MAX_PG_INT32,
         description="Maximum reviews to fetch per provider.",
     )
     time_budget_sec: float | None = Field(
         default=None,
         gt=0.0,
+        allow_inf_nan=False,
         description="Soft per-source time budget in seconds.",
     )
     background: bool = Field(
@@ -886,8 +931,8 @@ class SyncOrganizationRequest(BaseModel):
         description="Optional subset of providers to sync.",
     )
     mode: SyncMode = Field(default=SyncMode.DELTA, description="Sync mode: delta or full.")
-    max_reviews: int | None = Field(default=None, ge=1)
-    time_budget_sec: float | None = Field(default=None, gt=0.0)
+    max_reviews: int | None = Field(default=None, ge=1, le=MAX_PG_INT32)
+    time_budget_sec: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     background: bool = Field(
         default=False,
         description="Run synchronization in BackgroundTasks and return 202 Accepted.",
@@ -1024,6 +1069,16 @@ class AnalyticsFilterParams(BaseModel):
         description="Upper UTC boundary (date-only treated as 23:59:59.999999Z).",
         examples=["2026-12-31"],
     )
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> "AnalyticsFilterParams":
+        if (
+            self.date_from is not None
+            and self.date_to is not None
+            and self.date_from > self.date_to
+        ):
+            raise ValueError("date_from cannot be after date_to.")
+        return self
 
     def to_review_filter_params(
         self,

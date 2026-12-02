@@ -9,6 +9,7 @@ from reviews_agg.api.dependencies import get_analytics_service
 from reviews_agg.api.routers._filters import analytics_filters_dep, split_csv_values
 from reviews_agg.schemas.api import (
     ANALYTICS_PIVOT_OPENAPI_EXAMPLES,
+    MAX_PG_INT32,
     AnalyticsFilterParams,
     AnalyticsPivotRequest,
     AnalyticsPivotResponse,
@@ -116,7 +117,7 @@ async def get_analytics_rating_changes(
         Query(description="Filter events: all, upgrade, downgrade, or deleted."),
     ] = "all",
     limit: Annotated[int, Query(ge=1, le=500, description="Page size (1..500).")] = 50,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset.")] = 0,
+    offset: Annotated[int, Query(ge=0, le=MAX_PG_INT32, description="Pagination offset.")] = 0,
 ) -> RatingChangesResponse:
     return await analytics_service.get_rating_changes(
         filters,
@@ -146,7 +147,7 @@ async def get_analytics_attention_queue(
         AttentionSortBy, Query(description="Queue sort order: priority, newest, or oldest.")
     ] = "priority",
     limit: Annotated[int, Query(ge=1, le=500, description="Page size (1..500).")] = 50,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset.")] = 0,
+    offset: Annotated[int, Query(ge=0, le=MAX_PG_INT32, description="Pagination offset.")] = 0,
 ) -> AttentionQueueResponse:
     return await analytics_service.get_attention_queue(
         filters,

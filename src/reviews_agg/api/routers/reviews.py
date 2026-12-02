@@ -15,6 +15,7 @@ from reviews_agg.api.routers._filters import (
     parse_uuids,
 )
 from reviews_agg.schemas.api import (
+    MAX_PG_INT32,
     REVIEW_SEARCH_OPENAPI_EXAMPLES,
     DeletedFilterMode,
     ExportFormat,
@@ -143,16 +144,28 @@ def _review_base_filters_dep(
         bool | None, Query(description="Has rating/text changes in review_history.")
     ] = None,
     min_text_length: Annotated[
-        int | None, Query(ge=0, description="Minimum review text character length.")
+        int | None,
+        Query(ge=0, le=MAX_PG_INT32, description="Minimum review text character length."),
     ] = None,
     max_text_length: Annotated[
-        int | None, Query(ge=0, description="Maximum review text character length.")
+        int | None,
+        Query(ge=0, le=MAX_PG_INT32, description="Maximum review text character length."),
     ] = None,
     min_reply_time_hours: Annotated[
-        float | None, Query(ge=0.0, description="Minimum company reply delay in hours.")
+        float | None,
+        Query(
+            ge=0.0,
+            allow_inf_nan=False,
+            description="Minimum company reply delay in hours.",
+        ),
     ] = None,
     max_reply_time_hours: Annotated[
-        float | None, Query(ge=0.0, description="Maximum company reply delay in hours.")
+        float | None,
+        Query(
+            ge=0.0,
+            allow_inf_nan=False,
+            description="Maximum company reply delay in hours.",
+        ),
     ] = None,
     days_of_week: Annotated[
         list[str] | None,
@@ -222,7 +235,7 @@ async def list_filtered_reviews(
     base_filters: Annotated[dict[str, Any], Depends(_review_base_filters_dep)],
     query_service: Annotated[ReviewQueryService, Depends(get_query_service)],
     limit: Annotated[int, Query(ge=1, le=500, description="Page size (1..500).")] = 50,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset.")] = 0,
+    offset: Annotated[int, Query(ge=0, le=MAX_PG_INT32, description="Pagination offset.")] = 0,
 ) -> ReviewSearchResponse:
     filters = _build_filter_params(limit=limit, offset=offset, **base_filters)
     return await query_service.search_reviews(filters)
@@ -265,7 +278,7 @@ async def export_filtered_reviews(
     limit: Annotated[
         int, Query(ge=1, le=MAX_EXPORT_ROWS, description="Max rows to export (up to 10,000).")
     ] = MAX_EXPORT_ROWS,
-    offset: Annotated[int, Query(ge=0, description="Export offset.")] = 0,
+    offset: Annotated[int, Query(ge=0, le=MAX_PG_INT32, description="Export offset.")] = 0,
 ) -> Response:
     filters = _build_filter_params(limit=500, offset=offset, **base_filters)
     if export_format in {"csv", "jsonl"}:
