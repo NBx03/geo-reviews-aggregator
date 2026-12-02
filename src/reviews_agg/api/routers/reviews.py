@@ -7,7 +7,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, st
 from pydantic import ValidationError
 
 from reviews_agg.api.dependencies import get_query_service
-from reviews_agg.db.models import ProviderType
+from reviews_agg.api.routers._filters import parse_providers, parse_ratings, parse_uuids
 from reviews_agg.schemas.api import (
     REVIEW_SEARCH_OPENAPI_EXAMPLES,
     DeletedFilterMode,
@@ -22,66 +22,6 @@ from reviews_agg.schemas.api import (
 from reviews_agg.services.query_service import MAX_EXPORT_ROWS, ReviewQueryService
 
 router = APIRouter(prefix="/api/v1/reviews", tags=["Reviews"])
-
-
-def _split_csv_values(raw_values: list[str] | None) -> list[str] | None:
-    if not raw_values:
-        return None
-    parts: list[str] = []
-    for item in raw_values:
-        for chunk in item.split(","):
-            cleaned = chunk.strip()
-            if cleaned:
-                parts.append(cleaned)
-    return parts or None
-
-
-def _parse_providers(raw_values: list[str] | None) -> list[ProviderType] | None:
-    parts = _split_csv_values(raw_values)
-    if parts is None:
-        return None
-    try:
-        return [ProviderType(p) for p in parts]
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Invalid provider value in {parts!r}. Allowed: 2gis, google, yandex.",
-        ) from exc
-
-
-def _parse_uuids(raw_values: list[str] | None) -> list[UUID] | None:
-    parts = _split_csv_values(raw_values)
-    if parts is None:
-        return None
-    try:
-        return [UUID(val) for val in parts]
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Invalid UUID value in {parts!r}.",
-        ) from exc
-
-
-def _parse_ratings(raw_values: list[str] | None) -> list[int] | None:
-    parts = _split_csv_values(raw_values)
-    if parts is None:
-        return None
-    parsed: list[int] = []
-    for item in parts:
-        try:
-            rating_val = int(item)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Invalid rating '{item}'; expected integer 1..5.",
-            ) from exc
-        if rating_val < 1 or rating_val > 5:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Rating '{rating_val}' must be between 1 and 5.",
-            )
-        parsed.append(rating_val)
-    return parsed
 
 
 def _build_filter_params(
@@ -120,10 +60,10 @@ def _build_filter_params(
         return ReviewFilterParams(
             org_id=org_id,
             org_name=org_name,
-            location_ids=_parse_uuids(location_id),
-            providers=_parse_providers(provider),
+            location_ids=parse_uuids(location_id),
+            providers=parse_providers(provider),
             source_subprovider=source_subprovider,
-            ratings=_parse_ratings(rating),
+            ratings=parse_ratings(rating),
             min_rating=min_rating,
             max_rating=max_rating,
             date_from=date_from,

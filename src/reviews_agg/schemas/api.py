@@ -891,3 +891,387 @@ class SyncRunListResponse(BaseModel):
     limit: int
     offset: int
     items: list[SyncRunItem]
+
+
+TrendGranularity = Literal["day", "week", "month"]
+BenchmarkGroupBy = Literal["provider", "location"]
+RatingChangeDirection = Literal["all", "upgrade", "downgrade", "deleted"]
+RatingChangeType = Literal["upgrade", "downgrade", "text_edit", "deleted"]
+AttentionSortBy = Literal["priority", "newest", "oldest"]
+PivotDimension = Literal[
+    "provider",
+    "location",
+    "organization",
+    "rating",
+    "month",
+    "week",
+    "day_of_week",
+    "has_reply",
+    "has_photos",
+    "source_subprovider",
+]
+PivotSortField = Literal[
+    "reviews_count",
+    "avg_rating",
+    "negative_share_pct",
+    "reply_rate_pct",
+    "dimension",
+]
+
+
+class AnalyticsFilterParams(BaseModel):
+    """Shared filter scope for analytical aggregations."""
+
+    org_id: UUID | None = Field(default=None, description="Filter by organization UUID.")
+    org_name: str | None = Field(
+        default=None,
+        description="Case-insensitive substring match on organization name.",
+        examples=["Суши Восток"],
+    )
+    location_ids: list[UUID] | None = Field(
+        default=None,
+        description="Filter by one or more location UUIDs.",
+    )
+    providers: list[ProviderType] | None = Field(
+        default=None,
+        description="Filter by map providers (2gis, google, yandex).",
+    )
+    date_from: FromDateTime = Field(
+        default=None,
+        description="Lower UTC boundary (date-only treated as 00:00:00Z).",
+        examples=["2026-01-01"],
+    )
+    date_to: ToDateTime = Field(
+        default=None,
+        description="Upper UTC boundary (date-only treated as 23:59:59.999999Z).",
+        examples=["2026-12-31"],
+    )
+
+    def to_review_filter_params(
+        self,
+        *,
+        is_deleted: DeletedFilterMode = "active",
+    ) -> ReviewFilterParams:
+        """Convert analytical scope into ReviewFilterParams for shared SQL compilation."""
+        return ReviewFilterParams(
+            org_id=self.org_id,
+            org_name=self.org_name,
+            location_ids=self.location_ids,
+            providers=self.providers,
+            date_from=self.date_from,
+            date_to=self.date_to,
+            is_deleted=is_deleted,
+        )
+
+
+class TrendBucket(BaseModel):
+    """Single time-series bucket for review trends."""
+
+    period_start: str = Field(
+        description="ISO date representing the start of the UTC time bucket.",
+        examples=["2026-11-01"],
+    )
+    provider: str | None = Field(
+        default=None,
+        description="Provider name when split_by_provider=true.",
+    )
+    reviews_count: int = Field(description="Total active reviews in this bucket.")
+    avg_rating: float | None = Field(default=None, description="Average star rating.")
+    negative_count: int = Field(description="Count of 1–3★ reviews.")
+    negative_share_pct: float = Field(description="Share of 1–3★ reviews (%).")
+    positive_count: int = Field(description="Count of 4–5★ reviews.")
+    reply_rate_pct: float = Field(description="Share of reviews with an official reply (%).")
+    with_photos_count: int = Field(description="Count of reviews with photos.")
+
+
+class SnapshotSeriesPoint(BaseModel):
+    """Historical platform snapshot point for a single location."""
+
+    captured_at: datetime
+    provider: ProviderType
+    rating: Decimal | None = None
+    ratings_count: int | None = None
+    reviews_count: int | None = None
+    average_check_rub: int | None = None
+
+
+class TrendsResponse(BaseModel):
+    """Time-series review trends and optional location snapshot history."""
+
+    granularity: TrendGranularity
+    split_by_provider: bool
+    buckets: list[TrendBucket] = Field(default_factory=list)
+    snapshot_series: list[SnapshotSeriesPoint] = Field(default_factory=list)
+
+
+class BenchmarkRow(BaseModel):
+    """Performance and SLA metrics for one provider or branch."""
+
+    key: str = Field(description="Provider slug or location UUID.")
+    label: str = Field(description="Human-readable provider or branch name.")
+    reviews_count: int = Field(description="Active reviews count in the filtered slice.")
+    avg_rating: float | None = Field(default=None, description="Average review rating.")
+    negative_share_pct: float = Field(description="Share of 1–3★ reviews (%).")
+    positive_share_pct: float = Field(description="Share of 4–5★ reviews (%).")
+    response_rate_pct: float = Field(description="Official reply coverage across all reviews (%).")
+    negative_response_rate_pct: float | None = Field(
+        default=None,
+        description="Official reply coverage across 1–3★ negative reviews (%).",
+    )
+    median_reply_time_hours: float | None = Field(
+        default=None,
+        description="Median reply delay in hours (percentile_cont(0.5) for valid intervals).",
+    )
+    with_photos_share_pct: float = Field(description="Share of reviews with attached photos (%).")
+    official_rating: Decimal | None = Field(
+        default=None,
+        description="Weighted official platform card rating from location_sources.",
+    )
+    official_ratings_count: int | None = Field(
+        default=None,
+        description="Total official ratings count from location_sources.",
+    )
+    avg_check_rub: int | None = Field(
+        default=None,
+        description="Average check in RUB extracted from source metadata.",
+    )
+    sub_ratings_avg: dict[str, float] = Field(
+        default_factory=dict,
+        description="Averaged platform sub-ratings (e.g. food, service, atmosphere).",
+    )
+
+
+class BenchmarkResponse(BaseModel):
+    """Cross-provider or cross-branch benchmark comparison."""
+
+    group_by: BenchmarkGroupBy
+    rows: list[BenchmarkRow] = Field(default_factory=list)
+
+
+class RatingChangesSummary(BaseModel):
+    """Summary counters for rating mutations and deletions."""
+
+    upgrades_count: int = Field(default=0, description="Reviews where rating increased.")
+    downgrades_count: int = Field(default=0, description="Reviews where rating decreased.")
+    text_only_edits_count: int = Field(
+        default=0,
+        description="Reviews where text changed without a rating change.",
+    )
+    deleted_count: int = Field(default=0, description="Reviews marked deleted at source.")
+    avg_rating_delta: float | None = Field(
+        default=None,
+        description="Average rating delta across all rating-changing events.",
+    )
+
+
+class RatingChangeItem(BaseModel):
+    """Single review edit or deletion audit item."""
+
+    review_id: UUID
+    provider: ProviderType
+    location_id: UUID
+    location_name: str
+    author_name: str | None = None
+    change_type: RatingChangeType
+    old_rating: int | None = None
+    new_rating: int | None = None
+    rating_delta: int | None = None
+    changed_at: datetime
+    has_official_reply: bool
+    text_snippet: str | None = None
+
+
+class RatingChangesResponse(BaseModel):
+    """Reputation audit across review edits and deletions."""
+
+    direction: RatingChangeDirection
+    total: int
+    limit: int
+    offset: int
+    summary: RatingChangesSummary
+    items: list[RatingChangeItem] = Field(default_factory=list)
+
+
+class AttentionQueueSummary(BaseModel):
+    """Overview metrics for unanswered negative review queue."""
+
+    total_attention: int = 0
+    critical_1_star_count: int = 0
+    avg_wait_hours: float | None = None
+    by_provider: dict[str, int] = Field(default_factory=dict)
+    by_location: dict[str, int] = Field(default_factory=dict)
+
+
+class AttentionQueueItem(BaseModel):
+    """Prioritized problematic review requiring business response."""
+
+    review_id: UUID
+    provider: ProviderType
+    location_id: UUID
+    location_name: str
+    organization_name: str
+    rating: int = Field(ge=1, le=5)
+    published_at: datetime | None = None
+    author_name: str | None = None
+    text: str | None = None
+    has_photos: bool = False
+    overdue_hours: float = Field(description="Hours elapsed since review publication.")
+    overdue_days: float = Field(description="Days elapsed since review publication.")
+
+
+class AttentionQueueResponse(BaseModel):
+    """Paginated prioritized queue of problematic reviews."""
+
+    max_rating: int
+    unanswered_only: bool
+    sort_by: AttentionSortBy
+    limit: int
+    offset: int
+    summary: AttentionQueueSummary
+    items: list[AttentionQueueItem] = Field(default_factory=list)
+
+
+class KeywordSentimentItem(BaseModel):
+    """Sentiment breakdown for a single keyword/root."""
+
+    keyword: str
+    mentions_count: int = 0
+    share_of_reviews_pct: float = 0.0
+    avg_rating: float | None = None
+    positive_count: int = Field(default=0, description="4–5★ mentions.")
+    neutral_count: int = Field(default=0, description="3★ mentions.")
+    negative_count: int = Field(default=0, description="1–2★ mentions.")
+    negative_share_pct: float = 0.0
+    sample_negative_snippets: list[str] = Field(
+        default_factory=list,
+        description="Up to 2 short snippets from 1–2★ reviews mentioning this keyword.",
+    )
+
+
+class KeywordSentimentResponse(BaseModel):
+    """Keyword sentiment analysis across the filtered review slice."""
+
+    total_reviews_in_slice: int
+    search_in_replies: bool
+    items: list[KeywordSentimentItem] = Field(default_factory=list)
+
+
+ANALYTICS_PIVOT_OPENAPI_EXAMPLES: dict[str, dict[str, Any]] = {
+    "providers_by_day_of_week_2026": {
+        "summary": "Сравнение площадок по дням недели за 2026 год",
+        "description": "Группировка по площадке и дню недели за весь 2026 год.",
+        "value": {
+            "filter": {
+                "operator": "and",
+                "conditions": [
+                    {"field": "published_at", "op": "gte", "value": "2026-01-01"},
+                    {"field": "published_at", "op": "lte", "value": "2026-12-31"},
+                ],
+                "groups": [],
+            },
+            "include_deleted": False,
+            "group_by": ["provider", "day_of_week"],
+            "sort_by": "dimension",
+            "sort_order": "asc",
+            "limit": 100,
+        },
+    },
+    "photos_impact_by_provider": {
+        "summary": "Влияние наличия фото на средний рейтинг по площадкам",
+        "description": "Сравнение среднего рейтинга и доли негатива с фото и без фото.",
+        "value": {
+            "filter": None,
+            "include_deleted": False,
+            "group_by": ["provider", "has_photos"],
+            "sort_by": "reviews_count",
+            "sort_order": "desc",
+            "limit": 100,
+        },
+    },
+    "negative_reply_sla_by_location": {
+        "summary": "SLA ответов по филиалам только среди негативных 1–3★ отзывов",
+        "description": "Распределение ответов на негатив 1–3★ по филиалам и времени ответа.",
+        "value": {
+            "filter": {
+                "operator": "and",
+                "conditions": [{"field": "rating", "op": "lte", "value": 3}],
+                "groups": [],
+            },
+            "include_deleted": False,
+            "group_by": ["location", "has_reply"],
+            "sort_by": "reviews_count",
+            "sort_order": "desc",
+            "limit": 100,
+        },
+    },
+}
+
+
+class AnalyticsPivotRequest(BaseModel):
+    """Universal pivot table constructor request."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                item["value"] for item in ANALYTICS_PIVOT_OPENAPI_EXAMPLES.values()
+            ]
+        }
+    )
+
+    filter: ReviewFilterGroup | None = Field(
+        default=None,
+        description="Optional boolean DSL filter tree (AND/OR/NOT).",
+    )
+    include_deleted: bool = Field(
+        default=False,
+        description=(
+            "Include soft-deleted reviews when filter does not explicitly query is_deleted."
+        ),
+    )
+    group_by: list[PivotDimension] = Field(
+        min_length=1,
+        max_length=2,
+        description="1 or 2 unique dimensions to group by.",
+        examples=[["provider", "has_photos"]],
+    )
+    sort_by: PivotSortField = Field(
+        default="reviews_count",
+        description="Metric or dimension to sort buckets by.",
+    )
+    sort_order: SortOrder = Field(default="desc", description="Sort order.")
+    limit: int = Field(default=100, ge=1, le=500, description="Maximum number of buckets.")
+
+    @field_validator("group_by")
+    @classmethod
+    def validate_unique_dimensions(cls, value: list[PivotDimension]) -> list[PivotDimension]:
+        if len(set(value)) != len(value):
+            raise ValueError("group_by dimensions must be unique.")
+        return value
+
+
+class PivotBucket(BaseModel):
+    """Single aggregated cell/row in a pivot table."""
+
+    dimensions: dict[str, Any] = Field(
+        description="Mapping of requested dimension names to bucket values."
+    )
+    reviews_count: int
+    share_pct: float = Field(description="Share of total_matching_reviews (%).")
+    avg_rating: float | None = None
+    negative_share_pct: float = Field(description="Share of 1–3★ reviews (%).")
+    reply_rate_pct: float = Field(description="Share of reviews with an official reply (%).")
+    median_reply_time_hours: float | None = Field(
+        default=None,
+        description="Median official reply delay in hours.",
+    )
+
+
+class AnalyticsPivotResponse(BaseModel):
+    """Pivot table aggregation result with overall slice totals."""
+
+    group_by: list[PivotDimension]
+    total_matching_reviews: int
+    overall_avg_rating: float | None = None
+    overall_reply_rate_pct: float = 0.0
+    overall_negative_share_pct: float = 0.0
+    buckets: list[PivotBucket] = Field(default_factory=list)

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from reviews_agg.api.dependencies import SyncTaskStore
-from reviews_agg.api.routers import health, locations, reviews, sync
+from reviews_agg.api.routers import analytics, health, locations, reviews, sync
 from reviews_agg.db.session import engine
 from reviews_agg.providers.base import (
     CaptchaRequiredError,
@@ -48,6 +48,13 @@ OPENAPI_TAGS = [
         "description": (
             "Trigger single-location or organization-wide synchronization (sync or background), "
             "poll background tasks, and inspect sync_runs history."
+        ),
+    },
+    {
+        "name": "Analytics",
+        "description": (
+            "Location insights, time-series trends, provider/branch benchmarks, rating change "
+            "audits, attention queues, keyword sentiment, and custom pivot table constructor."
         ),
     },
 ]
@@ -182,6 +189,7 @@ def create_app() -> FastAPI:
     application.include_router(reviews.router)
     application.include_router(locations.router)
     application.include_router(sync.router)
+    application.include_router(analytics.router)
 
     return application
 

@@ -70,19 +70,28 @@ from reviews_agg.schemas.domain import GeoWarning, OfficialReply, ReviewPhoto
 MAX_EXPORT_ROWS = 10_000
 _XML_ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
-_EFFECTIVE_DATE_EXPR = func.coalesce(Review.published_at, Review.updated_at, Review.fetched_at)
-_REPLY_TEXT_EXPR = func.coalesce(Review.official_reply["text"].astext, "")
-_REPLY_AT_EXPR = func.nullif(Review.official_reply["replied_at"].astext, "").cast(
+EFFECTIVE_DATE_EXPR = func.coalesce(Review.published_at, Review.updated_at, Review.fetched_at)
+REPLY_TEXT_EXPR = func.coalesce(Review.official_reply["text"].astext, "")
+REPLY_AT_EXPR = func.nullif(Review.official_reply["replied_at"].astext, "").cast(
     DateTime(timezone=True)
 )
-_SUBPROVIDER_EXPR = Review.author_meta["source_platform"].astext
-_TEXT_LENGTH_EXPR = func.char_length(func.coalesce(Review.text, ""))
-_HAS_TEXT_EXPR = and_(Review.text.is_not(None), func.btrim(Review.text) != "")
-_HAS_PHOTOS_EXPR = func.jsonb_array_length(Review.photos) > 0
-_HAS_REPLY_EXPR = and_(
+SUBPROVIDER_EXPR = Review.author_meta["source_platform"].astext
+TEXT_LENGTH_EXPR = func.char_length(func.coalesce(Review.text, ""))
+HAS_TEXT_EXPR = and_(Review.text.is_not(None), func.btrim(Review.text) != "")
+HAS_PHOTOS_EXPR = func.jsonb_array_length(Review.photos) > 0
+HAS_REPLY_EXPR = and_(
     Review.official_reply.is_not(None),
-    func.btrim(_REPLY_TEXT_EXPR) != "",
+    func.btrim(REPLY_TEXT_EXPR) != "",
 )
+
+_EFFECTIVE_DATE_EXPR = EFFECTIVE_DATE_EXPR
+_REPLY_TEXT_EXPR = REPLY_TEXT_EXPR
+_REPLY_AT_EXPR = REPLY_AT_EXPR
+_SUBPROVIDER_EXPR = SUBPROVIDER_EXPR
+_TEXT_LENGTH_EXPR = TEXT_LENGTH_EXPR
+_HAS_TEXT_EXPR = HAS_TEXT_EXPR
+_HAS_PHOTOS_EXPR = HAS_PHOTOS_EXPR
+_HAS_REPLY_EXPR = HAS_REPLY_EXPR
 _WAS_EDITED_EXPR = exists(
     select(ReviewHistory.id).where(
         ReviewHistory.review_id == Review.id,
@@ -105,9 +114,13 @@ def sanitize_spreadsheet_cell(value: str | None) -> str:
     return cleaned
 
 
-def _ilike_contains(column: ColumnElement[Any], needle: str) -> ColumnElement[bool]:
+def ilike_contains(column: ColumnElement[Any], needle: str) -> ColumnElement[bool]:
+    """Build an escaped case-insensitive substring predicate."""
     escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return column.ilike(f"%{escaped}%", escape="\\")
+
+
+_ilike_contains = ilike_contains
 
 
 def _is_pure_date_input(value: Any) -> bool:
@@ -121,10 +134,14 @@ def _is_pure_date_input(value: Any) -> bool:
     return False
 
 
-def _tree_references_field(group: ReviewFilterGroup, field_name: str) -> bool:
+def tree_references_field(group: ReviewFilterGroup, field_name: str) -> bool:
+    """Return True if any condition in the DSL tree targets `field_name`."""
     if any(cond.field == field_name for cond in group.conditions):
         return True
-    return any(_tree_references_field(child, field_name) for child in group.groups)
+    return any(tree_references_field(child, field_name) for child in group.groups)
+
+
+_tree_references_field = tree_references_field
 
 
 def _parse_photos(raw_photos: Any) -> list[ReviewPhoto]:
@@ -494,6 +511,14 @@ class ReviewQueryService:
         if op == "in":
             return [_convert_single(item) for item in val]
         return _convert_single(val)
+
+    def build_filter_clauses(self, filters: ReviewFilterParams) -> list[ColumnElement[bool]]:
+        """Compile ReviewFilterParams into SQLAlchemy WHERE predicates."""
+        return self._build_filter_clauses(filters)
+
+    def compile_group(self, group: ReviewFilterGroup) -> ColumnElement[bool] | None:
+        """Compile a recursive ReviewFilterGroup DSL tree into a SQLAlchemy predicate."""
+        return self._compile_group(group)
 
     def _compile_group(self, group: ReviewFilterGroup) -> ColumnElement[bool] | None:
         parts: list[ColumnElement[bool]] = [
