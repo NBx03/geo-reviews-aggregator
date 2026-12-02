@@ -31,6 +31,8 @@ from reviews_agg.db.models import (
 from reviews_agg.db.session import async_session_factory, engine
 from reviews_agg.providers.base import ProviderError
 from reviews_agg.providers.google import has_saved_auth_session
+from reviews_agg.providers.url_resolver import DEFAULT_USER_AGENT
+from reviews_agg.providers.yandex import has_yandex_profile_cookies
 from reviews_agg.repositories import (
     get_location_with_sources,
     list_locations,
@@ -600,13 +602,23 @@ def doctor_cmd() -> None:
 
         _, channel_desc = _resolve_google_channel()
         rows.append(("Google Browser Channel", "[green]OK[/green]", channel_desc))
-        rows.append(
-            (
-                "Yandex Maps Provider",
-                "[green]OK[/green]",
-                "Playwright Chromium + fetchReviews replay ready",
+        yandex_profile_dir = Path(settings.YANDEX_PLAYWRIGHT_PROFILE_DIR)
+        if has_yandex_profile_cookies(yandex_profile_dir):
+            rows.append(
+                (
+                    "Yandex Maps Provider",
+                    "[green]OK[/green]",
+                    f"persistent profile ready ({settings.YANDEX_PLAYWRIGHT_PROFILE_DIR})",
+                )
             )
-        )
+        else:
+            rows.append(
+                (
+                    "Yandex Maps Provider",
+                    "[green]OK[/green]",
+                    "fresh profile — run 'reviews-agg auth yandex' if SmartCaptcha appears",
+                )
+            )
 
         try:
             from reviews_agg.providers import TwoGisProvider
@@ -881,7 +893,18 @@ def insights_cmd(
             )
         console.print(src_table)
 
-    dist_table = Table(title="Rating Distribution (1–5★)")
+    dist_title = "Rating Distribution (1–5★)"
+    if insights.rating_breakdown_providers and (
+        len(insights.rating_breakdown_providers) < len(insights.sources)
+        or insights.rating_breakdown_total != insights.total_ratings_count
+    ):
+        provs = ", ".join(p.value for p in insights.rating_breakdown_providers)
+        dist_title = (
+            f"Rating Distribution (1–5★) — {provs} "
+            f"({insights.rating_breakdown_total} of {insights.total_ratings_count} ratings)"
+        )
+
+    dist_table = Table(title=dist_title)
     dist_table.add_column("Stars", justify="right")
     dist_table.add_column("Distribution")
     dist_table.add_column("Count", justify="right")
@@ -901,12 +924,16 @@ def insights_cmd(
         facts_table = Table(title="Review Topics (Facts)")
         facts_table.add_column("Topic", style="cyan")
         facts_table.add_column("Positive", justify="right", style="green")
+        facts_table.add_column("Neutral", justify="right", style="dim")
         facts_table.add_column("Negative", justify="right", style="red")
         facts_table.add_column("Total", justify="right")
         for fact in insights.facts:
+            neutral_val = fact.total_count - fact.positive_count - fact.negative_count
+            neutral_str = str(neutral_val) if fact.total_count > 0 and neutral_val >= 0 else "-"
             facts_table.add_row(
                 fact.name,
                 str(fact.positive_count),
+                neutral_str,
                 str(fact.negative_count),
                 str(fact.total_count),
             )
@@ -1022,6 +1049,74 @@ def auth_google_cmd(
         console.print(f"[green]Google session saved[/green] in {profile_dir}")
     else:
         console.print(f"[yellow]No cookie file detected[/yellow] in {profile_dir}")
+
+
+@auth_app.command("yandex")
+def auth_yandex_cmd(
+    channel: Annotated[
+        str | None,
+        typer.Option("--channel", help="Browser channel: chrome, msedge, or chromium."),
+    ] = None,
+) -> None:
+    """Open a persistent browser window to warm Yandex Maps cookies or pass SmartCaptcha."""
+    if channel is not None:
+        resolved_channel, channel_desc = _resolve_google_channel(channel)
+    elif settings.YANDEX_PLAYWRIGHT_CHANNEL:
+        resolved_channel = settings.YANDEX_PLAYWRIGHT_CHANNEL
+        channel_desc = f"configured: {resolved_channel}"
+    else:
+        resolved_channel = None
+        channel_desc = "default: bundled chromium"
+
+    profile_dir = Path(settings.YANDEX_PLAYWRIGHT_PROFILE_DIR)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _interactive_yandex_session() -> bool:
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=False,
+                channel=resolved_channel,
+                user_agent=DEFAULT_USER_AGENT,
+                viewport={"width": 1280, "height": 900},
+                locale="ru-RU",
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(
+                    "https://yandex.ru/maps/",
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+                console.print(
+                    Panel(
+                        "\n".join(
+                            [
+                                f"Browser Channel: {channel_desc}",
+                                f"Profile Directory: {profile_dir}",
+                                "",
+                                "1. Complete SmartCaptcha (or optionally sign into Yandex ID) "
+                                "in the opened window.",
+                                "2. Open any place card and make sure reviews load normally.",
+                                "3. Return to this terminal and press Enter to save & close.",
+                            ]
+                        ),
+                        title="Yandex Maps Session Warm-Up",
+                    )
+                )
+                await asyncio.to_thread(input, "Press Enter after completing Yandex Maps check...")
+            finally:
+                await context.close()
+        return has_yandex_profile_cookies(profile_dir)
+
+    saved = _run_async(_interactive_yandex_session())
+    if saved:
+        console.print(f"[green]Yandex session cookies saved[/green] in {profile_dir}")
+    else:
+        console.print(f"[yellow]No Yandex cookies detected[/yellow] in {profile_dir}")
 
 
 @app.command("add-source")

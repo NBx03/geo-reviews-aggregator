@@ -275,6 +275,8 @@ class LocationInsights(BaseModel):
     branch_count_at_source: int | None = None
     ai_summary: str | None = None
     rating_distribution: list[RatingBar] = Field(default_factory=list)
+    rating_breakdown_providers: list[ProviderType] = Field(default_factory=list)
+    rating_breakdown_total: int = 0
     facts: list[ReviewFact] = Field(default_factory=list)
     emojis: dict[str, int] = Field(default_factory=dict)
     dynamics: dict[ProviderType, SnapshotDelta] = Field(default_factory=dict)

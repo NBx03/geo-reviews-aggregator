@@ -5,15 +5,18 @@ import contextlib
 import json
 import logging
 import re
+import sqlite3
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 from pydantic import ValidationError
 from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
 
+from reviews_agg.config import settings
 from reviews_agg.db.models import ProviderType
 from reviews_agg.providers.base import (
     BaseReviewProvider,
@@ -40,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 _YANDEX_MAX_PAGE_SIZE = 50
 _YANDEX_OFFSET_CAP = 600
+_EXTRA_RANKINGS = ("by_rating_asc", "by_rating_desc")
 _STATE_VIEW_SCRIPT_RE = re.compile(
     r'<script[^>]*class=["\'][^"\']*\bstate-view\b[^"\']*["\'][^>]*>(.*?)</script>',
     re.DOTALL | re.IGNORECASE,
@@ -49,6 +53,31 @@ _AVG_BILL_INT_RE = re.compile(r"\d[\d\s\u00a0]*")
 
 class _RetryableYandexError(ProviderError):
     """Internal retryable browser or HTTP error."""
+
+
+def has_yandex_profile_cookies(profile_dir: Path | str) -> bool:
+    """Check whether a Chromium persistent profile contains Yandex cookies."""
+    base = Path(profile_dir)
+    for candidate in (base / "Default" / "Network" / "Cookies", base / "Default" / "Cookies"):
+        if not candidate.is_file():
+            continue
+        try:
+            conn = sqlite3.connect(
+                f"file:{candidate.as_posix()}?mode=ro",
+                uri=True,
+                timeout=0.5,
+            )
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM cookies WHERE host_key LIKE '%yandex.%' LIMIT 1"
+                ).fetchone()
+                if row is not None:
+                    return True
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+    return False
 
 
 def _clean_str(value: Any) -> str | None:
@@ -102,9 +131,9 @@ def _parse_average_bill_rub(bill_text: str | None) -> int | None:
 
 
 def compute_yandex_signature(params: Mapping[str, str | int]) -> str:
-    """Compute Yandex Maps 32-bit unsigned DJB2 XOR signature over sorted query parameters."""
+    """Compute Yandex Maps 32-bit unsigned DJB2 XOR signature using JS-compatible %20 encoding."""
     sorted_pairs = sorted((str(k), str(v)) for k, v in params.items() if str(k) != "s")
-    encoded = urlencode(sorted_pairs)
+    encoded = urlencode(sorted_pairs, quote_via=quote)
     h = 5381
     for ch in encoded:
         h = ((h << 5) + h ^ ord(ch)) & 0xFFFFFFFF
@@ -133,7 +162,7 @@ def build_fetch_reviews_url(
 
     parsed = urlparse(base_url)
     ordered_params = sorted(merged.items())
-    return urlunparse(parsed._replace(query=urlencode(ordered_params)))
+    return urlunparse(parsed._replace(query=urlencode(ordered_params, quote_via=quote)))
 
 
 def _extract_state_view_dict(html_or_json: str | dict[str, Any]) -> dict[str, Any]:
@@ -288,6 +317,25 @@ def parse_yandex_state_view(html_or_json: str | dict[str, Any]) -> NormalizedSum
     )
 
 
+def _extract_videos_metadata(raw_videos: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_videos, list):
+        return []
+    videos: list[dict[str, Any]] = []
+    for item in raw_videos:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {}
+        for key in ("id", "videoId", "url", "videoUrl", "playerUrl", "thumbnailUrl"):
+            val = _clean_str(item.get(key))
+            if val:
+                entry[key] = val
+        if tpl := _clean_str(item.get("thumbnailUrlTemplate")):
+            entry["thumbnail_url"] = tpl.replace("{size}", "XL")
+        if entry:
+            videos.append(entry)
+    return videos
+
+
 def parse_yandex_review(raw: dict[str, Any]) -> NormalizedReview:
     """Parse a single Yandex Maps review object into a NormalizedReview DTO."""
     if not isinstance(raw, dict):
@@ -303,7 +351,17 @@ def parse_yandex_review(raw: dict[str, Any]) -> NormalizedReview:
             f"Invalid rating in Yandex Maps review {review_id}: {raw.get('rating')!r}"
         )
 
-    text = _clean_str(raw.get("text"))
+    original_text = _clean_str(raw.get("text"))
+    text_lang = _clean_str(raw.get("textLanguage"))
+    raw_translations = raw.get("textTranslations")
+    translations = raw_translations if isinstance(raw_translations, dict) else {}
+    ru_translation = _clean_str(translations.get("ru"))
+
+    if text_lang and text_lang.lower() != "ru" and ru_translation:
+        text = ru_translation
+    else:
+        text = original_text
+
     published_at = _parse_iso_dt(raw.get("updatedTime"))
 
     author = raw.get("author") if isinstance(raw.get("author"), dict) else {}
@@ -352,16 +410,23 @@ def parse_yandex_review(raw: dict[str, Any]) -> NormalizedReview:
         )
 
     reactions_raw = raw.get("reactions") if isinstance(raw.get("reactions"), dict) else {}
-    raw_payload = dict(raw)
-    raw_payload["extracted_details"] = {
+    extracted_details: dict[str, Any] = {
         "reactions": {
             "likes": _to_int(reactions_raw.get("likes")) or 0,
             "dislikes": _to_int(reactions_raw.get("dislikes")) or 0,
         },
         "pinned": bool(raw.get("pinned", False)),
-        "text_language": _clean_str(raw.get("textLanguage")),
-        "has_translations": bool(raw.get("textTranslations")),
+        "text_language": text_lang,
+        "has_translations": bool(translations),
     }
+    if text_lang and text_lang.lower() != "ru" and ru_translation and original_text:
+        extracted_details["original_text"] = original_text
+    videos = _extract_videos_metadata(raw.get("videos"))
+    if videos:
+        extracted_details["videos"] = videos
+
+    raw_payload = dict(raw)
+    raw_payload["extracted_details"] = extracted_details
 
     try:
         return NormalizedReview(
@@ -379,6 +444,56 @@ def parse_yandex_review(raw: dict[str, Any]) -> NormalizedReview:
         )
     except ValidationError as exc:
         raise ProviderParseError(f"Invalid Yandex Maps review payload {review_id}: {exc}") from exc
+
+
+def extract_rotated_csrf_token(payload: dict[str, Any]) -> str | None:
+    """Return a rotated csrfToken when Yandex returns a token refresh instead of review data."""
+    if not isinstance(payload, dict):
+        return None
+    token = _clean_str(payload.get("csrfToken"))
+    if not token:
+        return None
+    data = payload.get("data")
+    if isinstance(data, dict) and isinstance(data.get("reviews"), list):
+        return None
+    return token
+
+
+def filter_yandex_reviews_page(
+    page_reviews: list[NormalizedReview],
+    *,
+    since_dt: datetime | None,
+    seen_review_ids: set[str],
+    skip_remaining: int = 0,
+    max_remaining: int | None = None,
+) -> tuple[list[NormalizedReview], bool, bool]:
+    """Filter a review page for delta cutoff (ignoring pinned), deduplication, and max cap."""
+    effective = page_reviews[skip_remaining:] if skip_remaining else page_reviews
+    filtered: list[NormalizedReview] = []
+    reached_since_cutoff = False
+
+    for rev in effective:
+        is_pinned = bool(rev.raw_payload.get("extracted_details", {}).get("pinned"))
+        if (
+            since_dt is not None
+            and rev.published_at is not None
+            and rev.published_at < since_dt
+        ):
+            if is_pinned:
+                continue
+            reached_since_cutoff = True
+            break
+        if rev.external_review_id in seen_review_ids:
+            continue
+        seen_review_ids.add(rev.external_review_id)
+        filtered.append(rev)
+
+    hit_max_reviews = False
+    if max_remaining is not None and len(filtered) >= max_remaining:
+        filtered = filtered[: max(0, max_remaining)]
+        hit_max_reviews = True
+
+    return filtered, reached_since_cutoff, hit_max_reviews
 
 
 def parse_yandex_reviews_response(
@@ -440,15 +555,16 @@ def _build_reviews_page_url(external_place_id: str, canonical_url: str) -> str:
     return f"https://yandex.ru/maps/org/{clean_id}/reviews/"
 
 
-def _extract_query_base(url: str) -> tuple[str, dict[str, str]]:
-    parsed = urlparse(url)
-    base_url = urlunparse(parsed._replace(query="", fragment=""))
-    base_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    return base_url, base_params
+def _build_fetch_base_url(page_url: str, fallback_url: str) -> str:
+    parsed_page = urlparse(page_url)
+    if parsed_page.scheme in {"http", "https"} and parsed_page.netloc:
+        return f"{parsed_page.scheme}://{parsed_page.netloc}/maps/api/business/fetchReviews"
+    parsed_fb = urlparse(fallback_url)
+    return urlunparse(parsed_fb._replace(query="", fragment=""))
 
 
 class YandexMapsProvider(BaseReviewProvider):
-    """Streaming Yandex Maps provider using headless Chromium and signed fetchReviews replay."""
+    """Streaming Yandex Maps provider using persistent Chromium and signed fetchReviews replay."""
 
     provider = ProviderType.YANDEX
     supports_streaming = True
@@ -456,12 +572,24 @@ class YandexMapsProvider(BaseReviewProvider):
     def __init__(
         self,
         *,
-        headless: bool = True,
+        headless: bool | None = None,
+        use_persistent_profile: bool | None = None,
+        profile_dir: str | Path | None = None,
+        channel: str | None = None,
         timeout_ms: int = 30_000,
         page_size: int = 50,
         request_delay_sec: float = 0.5,
     ) -> None:
-        self.headless = headless
+        self.headless = settings.PLAYWRIGHT_HEADLESS if headless is None else headless
+        self.use_persistent_profile = (
+            settings.YANDEX_USE_PERSISTENT_PROFILE
+            if use_persistent_profile is None
+            else use_persistent_profile
+        )
+        self.profile_dir = Path(
+            profile_dir if profile_dir is not None else settings.YANDEX_PLAYWRIGHT_PROFILE_DIR
+        )
+        self.channel = settings.YANDEX_PLAYWRIGHT_CHANNEL if channel is None else channel
         self.timeout_ms = timeout_ms
         self.page_size = max(1, min(page_size, _YANDEX_MAX_PAGE_SIZE))
         self.request_delay_sec = request_delay_sec
@@ -499,7 +627,6 @@ class YandexMapsProvider(BaseReviewProvider):
                 ):
                     raise CaptchaRequiredError("Yandex SmartCaptcha blocked fetchReviews request.")
                 if status == 429 or status >= 500:
-                    # Try page-level fetch once on transient error before retrying.
                     eval_res = await page.evaluate(
                         """async (u) => {
                             const r = await fetch(u, {credentials: 'include'});
@@ -537,6 +664,40 @@ class YandexMapsProvider(BaseReviewProvider):
 
         raise ProviderParseError("Exhausted retries fetching Yandex reviews.")
 
+    async def _fetch_page_with_csrf_retry(
+        self,
+        context: Any,
+        page: Any,
+        base_url: str,
+        base_params: dict[str, str],
+        *,
+        page_num: int,
+        ranking: str,
+    ) -> dict[str, Any]:
+        """Fetch a signed page and transparently rotate csrfToken up to 2 times if requested."""
+        for attempt_idx in range(3):
+            signed_url = build_fetch_reviews_url(
+                base_url,
+                base_params,
+                page=page_num,
+                page_size=self.page_size,
+                ranking=ranking,
+            )
+            payload = await self._fetch_reviews_json(context, page, signed_url)
+            rotated_token = extract_rotated_csrf_token(payload)
+            if rotated_token is None:
+                return payload
+            base_params["csrfToken"] = rotated_token
+            logger.debug(
+                "Rotated Yandex csrfToken on page=%d ranking=%s (attempt=%d)",
+                page_num,
+                ranking,
+                attempt_idx + 1,
+            )
+        raise ProviderParseError(
+            f"Yandex fetchReviews kept rotating csrfToken on page={page_num} ranking={ranking}."
+        )
+
     async def iter_pages(
         self,
         external_place_id: str,
@@ -546,8 +707,9 @@ class YandexMapsProvider(BaseReviewProvider):
         start_cursor: str | None = None,
         since_dt: datetime | None = None,
         max_reviews: int | None = None,
+        multi_ranking_on_cap: bool = True,
     ) -> AsyncIterator[ReviewPage]:
-        """Yield normalized review pages from Yandex Maps sorted newest-first (`by_time`)."""
+        """Yield normalized review pages from Yandex Maps with optional multi-ranking backfill."""
         # Yandex pagination uses deterministic 1-based page numbers via start_offset.
         del start_cursor
 
@@ -562,17 +724,33 @@ class YandexMapsProvider(BaseReviewProvider):
         )
 
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(
-                headless=self.headless,
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-            try:
+            browser: Any = None
+            context: Any = None
+            if self.use_persistent_profile:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                context = await pw.chromium.launch_persistent_context(
+                    user_data_dir=str(self.profile_dir),
+                    headless=self.headless,
+                    channel=self.channel,
+                    user_agent=DEFAULT_USER_AGENT,
+                    locale="ru-RU",
+                    viewport={"width": 1280, "height": 900},
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
+            else:
+                browser = await pw.chromium.launch(
+                    headless=self.headless,
+                    channel=self.channel,
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
                 context = await browser.new_context(
                     user_agent=DEFAULT_USER_AGENT,
                     locale="ru-RU",
                     viewport={"width": 1280, "height": 900},
                 )
-                page = await context.new_page()
+
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
 
                 captured_by_time: list[tuple[str, str]] = []
                 captured_any: list[tuple[str, str]] = []
@@ -653,22 +831,25 @@ class YandexMapsProvider(BaseReviewProvider):
                     )
                     return
 
-                # Trigger newest-first ('by_time') sort when the sort dropdown is rendered.
-                sort_trigger = page.locator('text="По умолчанию" >> visible=true')
-                if await sort_trigger.count() > 0:
-                    by_time_event.clear()
-                    await sort_trigger.first.click()
-                    newest_opt = page.locator('text="По новизне" >> visible=true')
-                    with contextlib.suppress(PlaywrightTimeoutError):
-                        await newest_opt.first.wait_for(state="visible", timeout=5_000)
-                    if await newest_opt.count() > 0:
-                        await newest_opt.first.click()
-                        with contextlib.suppress(TimeoutError):
-                            await asyncio.wait_for(by_time_event.wait(), timeout=10.0)
-
-                if not captured_by_time and not captured_any:
+                # Wait for initial fetchReviews if not already captured during page load.
+                if not captured_any:
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(any_fetch_event.wait(), timeout=5.0)
+
+                # Best-effort UI click to switch to newest-first (RU or EN); works without it too.
+                sort_trigger = page.locator('text="По умолчанию" >> visible=true').or_(
+                    page.locator('text="By default" >> visible=true')
+                )
+                if await sort_trigger.count() > 0:
+                    with contextlib.suppress(Exception):
+                        by_time_event.clear()
+                        await sort_trigger.first.click(timeout=3_000)
+                        newest_opt = page.locator('text="По новизне" >> visible=true').or_(
+                            page.locator('text="By newest" >> visible=true')
+                        )
+                        await newest_opt.first.wait_for(state="visible", timeout=3_000)
+                        await newest_opt.first.click(timeout=3_000)
+                        await asyncio.wait_for(by_time_event.wait(), timeout=6.0)
 
                 if captured_by_time:
                     template_url, first_page_body = captured_by_time[-1]
@@ -681,7 +862,8 @@ class YandexMapsProvider(BaseReviewProvider):
                         f"Did not capture fetchReviews request on Yandex Maps page {page.url!r}."
                     )
 
-                base_url, base_params = _extract_query_base(template_url)
+                base_url = _build_fetch_base_url(page.url, template_url)
+                base_params = dict(parse_qsl(urlparse(template_url).query, keep_blank_values=True))
                 max_pages = _YANDEX_OFFSET_CAP // self.page_size
                 start_page = (max(0, start_offset) // self.page_size) + 1
 
@@ -699,10 +881,21 @@ class YandexMapsProvider(BaseReviewProvider):
                     )
                     return
 
+                use_multi_ranking = (
+                    multi_ranking_on_cap
+                    and effective_since_dt is None
+                    and start_offset == 0
+                    and max_reviews is None
+                )
+
                 summary_emitted = False
                 total_emitted = 0
+                seen_review_ids: set[str] = set()
                 skip_remaining = max(0, start_offset) % self.page_size
+                hit_by_time_cap = False
+                total_count_estimate = summary.reviews_count or 0
 
+                # Phase 1: primary chronological 'by_time' pass.
                 for page_num in range(start_page, max_pages + 1):
                     if page_num == 1 and has_by_time_first_body:
                         try:
@@ -711,17 +904,30 @@ class YandexMapsProvider(BaseReviewProvider):
                             raise ProviderParseError(
                                 f"Malformed initial fetchReviews JSON: {exc}"
                             ) from exc
+                        rotated = extract_rotated_csrf_token(payload)
+                        if rotated is not None:
+                            base_params["csrfToken"] = rotated
+                            payload = await self._fetch_page_with_csrf_retry(
+                                context,
+                                page,
+                                base_url,
+                                base_params,
+                                page_num=page_num,
+                                ranking="by_time",
+                            )
                     else:
-                        if page_num > start_page and self.request_delay_sec > 0:
+                        if (page_num > start_page or not has_by_time_first_body) and (
+                            self.request_delay_sec > 0
+                        ):
                             await asyncio.sleep(self.request_delay_sec)
-                        signed_url = build_fetch_reviews_url(
+                        payload = await self._fetch_page_with_csrf_retry(
+                            context,
+                            page,
                             base_url,
                             base_params,
-                            page=page_num,
-                            page_size=self.page_size,
+                            page_num=page_num,
                             ranking="by_time",
                         )
-                        payload = await self._fetch_reviews_json(context, page, signed_url)
 
                     page_reviews, params = parse_yandex_reviews_response(payload)
                     page_offset = (page_num - 1) * self.page_size
@@ -730,45 +936,24 @@ class YandexMapsProvider(BaseReviewProvider):
                         err = params["error"]
                         err_code = err.get("code") if isinstance(err, dict) else None
                         if err_code == 500 and page_offset >= _YANDEX_OFFSET_CAP:
-                            summary.metadata.extra["history_capped"] = True
-                            summary.metadata.extra["history_cap_limit"] = _YANDEX_OFFSET_CAP
-                            yield ReviewPage(
-                                reviews=[],
-                                offset=page_offset,
-                                next_offset=page_offset,
-                                has_more=False,
-                                summary=summary,
-                                source_capped=True,
-                                source_cap_reason="yandex_offset_limit_600",
-                            )
-                            return
+                            hit_by_time_cap = True
+                            break
                         raise ProviderParseError(f"Yandex fetchReviews error: {err}")
 
-                    effective_reviews = (
-                        page_reviews[skip_remaining:] if skip_remaining else page_reviews
-                    )
                     consumed_before_slice = skip_remaining
+                    max_remaining = (
+                        max(0, max_reviews - total_emitted)
+                        if max_reviews is not None
+                        else None
+                    )
+                    filtered, reached_since_cutoff, hit_max_reviews = filter_yandex_reviews_page(
+                        page_reviews,
+                        since_dt=effective_since_dt,
+                        seen_review_ids=seen_review_ids,
+                        skip_remaining=skip_remaining,
+                        max_remaining=max_remaining,
+                    )
                     skip_remaining = 0
-
-                    filtered: list[NormalizedReview] = []
-                    reached_since_cutoff = False
-                    for rev in effective_reviews:
-                        is_pinned = bool(rev.raw_payload.get("extracted_details", {}).get("pinned"))
-                        if (
-                            effective_since_dt is not None
-                            and not is_pinned
-                            and rev.published_at is not None
-                            and rev.published_at < effective_since_dt
-                        ):
-                            reached_since_cutoff = True
-                            break
-                        filtered.append(rev)
-
-                    hit_max_reviews = False
-                    if max_reviews is not None and total_emitted + len(filtered) >= max_reviews:
-                        remaining = max(0, max_reviews - total_emitted)
-                        filtered = filtered[:remaining]
-                        hit_max_reviews = True
 
                     total_emitted += len(filtered)
                     next_offset = (
@@ -779,11 +964,11 @@ class YandexMapsProvider(BaseReviewProvider):
 
                     total_pages = _to_int(params.get("totalPages")) or 0
                     remained = _to_int(params.get("reviewsRemained")) or 0
-                    total_count = _to_int(params.get("count")) or summary.reviews_count or 0
+                    total_count_estimate = _to_int(params.get("count")) or total_count_estimate
                     has_more_server = (
                         bool(page_reviews)
                         and page_num < total_pages
-                        and (remained > 0 or next_offset < total_count)
+                        and (remained > 0 or next_offset < total_count_estimate)
                     )
 
                     hit_cap = (
@@ -792,6 +977,19 @@ class YandexMapsProvider(BaseReviewProvider):
                         and has_more_server
                         and (page_num * self.page_size >= _YANDEX_OFFSET_CAP)
                     )
+
+                    if hit_cap and use_multi_ranking:
+                        hit_by_time_cap = True
+                        yield ReviewPage(
+                            reviews=filtered,
+                            offset=page_offset,
+                            next_offset=next_offset,
+                            has_more=True,
+                            summary=summary if not summary_emitted else None,
+                            reached_since_cutoff=False,
+                        )
+                        summary_emitted = True
+                        break
 
                     if hit_cap:
                         summary.metadata.extra["history_capped"] = True
@@ -821,6 +1019,82 @@ class YandexMapsProvider(BaseReviewProvider):
 
                     if reached_since_cutoff or hit_max_reviews or not has_more:
                         return
+
+                if not hit_by_time_cap:
+                    return
+
+                # Phase 2: multi-ranking backfill beyond 600 using by_rating_asc / by_rating_desc.
+                for extra_ranking in _EXTRA_RANKINGS:
+                    if total_count_estimate > 0 and len(seen_review_ids) >= total_count_estimate:
+                        break
+                    for page_num in range(1, max_pages + 1):
+                        if self.request_delay_sec > 0:
+                            await asyncio.sleep(self.request_delay_sec)
+                        payload = await self._fetch_page_with_csrf_retry(
+                            context,
+                            page,
+                            base_url,
+                            base_params,
+                            page_num=page_num,
+                            ranking=extra_ranking,
+                        )
+                        page_reviews, params = parse_yandex_reviews_response(payload)
+                        if "error" in params:
+                            err = params["error"]
+                            err_code = err.get("code") if isinstance(err, dict) else None
+                            if err_code == 500:
+                                break
+                            raise ProviderParseError(f"Yandex fetchReviews error: {err}")
+
+                        if not page_reviews:
+                            break
+
+                        unique_batch: list[NormalizedReview] = []
+                        for rev in page_reviews:
+                            if rev.external_review_id in seen_review_ids:
+                                continue
+                            seen_review_ids.add(rev.external_review_id)
+                            unique_batch.append(rev)
+
+                        total_emitted += len(unique_batch)
+                        if unique_batch:
+                            yield ReviewPage(
+                                reviews=unique_batch,
+                                offset=total_emitted - len(unique_batch),
+                                next_offset=total_emitted,
+                                has_more=True,
+                                summary=summary if not summary_emitted else None,
+                            )
+                            summary_emitted = True
+
+                        total_pages = _to_int(params.get("totalPages")) or 0
+                        remained = _to_int(params.get("reviewsRemained")) or 0
+                        if (
+                            page_num >= total_pages
+                            or remained <= 0
+                            or (
+                                total_count_estimate > 0
+                                and len(seen_review_ids) >= total_count_estimate
+                            )
+                        ):
+                            break
+
+                # Close multi-ranking stream and guard against false soft-delete when incomplete.
+                is_still_incomplete = (
+                    total_count_estimate == 0 or len(seen_review_ids) < total_count_estimate
+                )
+                if is_still_incomplete:
+                    summary.metadata.extra["history_capped"] = True
+                    summary.metadata.extra["history_cap_limit"] = len(seen_review_ids)
+                yield ReviewPage(
+                    reviews=[],
+                    offset=total_emitted,
+                    next_offset=total_emitted,
+                    has_more=False,
+                    summary=summary,
+                    source_capped=is_still_incomplete,
+                    source_cap_reason="yandex_multi_ranking_cap" if is_still_incomplete else None,
+                )
             except ProviderError:
                 raise
             except PlaywrightTimeoutError as exc:
@@ -828,7 +1102,10 @@ class YandexMapsProvider(BaseReviewProvider):
                     f"Yandex Maps browser operation timed out: {exc}"
                 ) from exc
             finally:
-                await browser.close()
+                if context is not None:
+                    await context.close()
+                if browser is not None:
+                    await browser.close()
 
     async def fetch(
         self,

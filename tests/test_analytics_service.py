@@ -259,6 +259,9 @@ def test_cli_help_and_json_smoke(
     auth_res = runner.invoke(app, ["auth", "google", "--help"])
     assert auth_res.exit_code == 0
 
+    auth_ya_res = runner.invoke(app, ["auth", "yandex", "--help"])
+    assert auth_ya_res.exit_code == 0
+
     from uuid import uuid4
 
     from reviews_agg.schemas.domain import LocationInsights, OrganizationSummary
@@ -386,6 +389,7 @@ async def test_location_insights_merges_facts_across_2gis_and_yandex(
         rating=Decimal("4.8"),
         ratings_count=200,
         reviews_count=50,
+        rating_breakdown={"5": 150, "4": 30, "3": 10, "2": 5, "1": 5},
         metadata=SourceMetadata(
             facts=[
                 ReviewFact(name="еда", positive_count=0, negative_count=0, total_count=0),
@@ -438,5 +442,7 @@ async def test_location_insights_merges_facts_across_2gis_and_yandex(
         by_provider = {row.provider: row for row in insights.sources}
         assert by_provider[ProviderType.YANDEX].history_capped is True
         assert by_provider[ProviderType.YANDEX].history_cap_limit == 600
+        assert insights.rating_breakdown_providers == [ProviderType.TWOGIS]
+        assert insights.rating_breakdown_total == 200
     finally:
         await _cleanup_org(session_factory, org_name)

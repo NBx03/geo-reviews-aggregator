@@ -164,6 +164,26 @@ class TestParseCanonicalUrl:
                 55.011985,
                 82.960539,
             ),
+            (
+                "https://maps.yandex.ru/?ll=82.960539%2C55.011985"
+                "&poi%5Buri%5D=ymapsbm1%3A%2F%2Forg%3Foid%3D67009334690&z=16",
+                "67009334690",
+                55.011985,
+                82.960539,
+            ),
+            (
+                "https://yandex.com/maps/65/novosibirsk/?ll=82.904440,55.029952"
+                "&poi[uri]=ymapsbm1://org?oid=209669242317",
+                "209669242317",
+                55.029952,
+                82.904440,
+            ),
+            (
+                "https://yandex.kz/maps/org/67009334690/",
+                "67009334690",
+                None,
+                None,
+            ),
         ],
     )
     def test_yandex_canonical_variants(
@@ -177,6 +197,7 @@ class TestParseCanonicalUrl:
 
         assert resolved.provider == ProviderType.YANDEX
         assert resolved.external_place_id == expected_id
+        assert resolved.canonical_url == f"https://yandex.ru/maps/org/{expected_id}/"
         assert resolved.latitude == (
             pytest.approx(expected_lat) if expected_lat is not None else None
         )
@@ -272,7 +293,10 @@ class TestShortUrlDetectionAndResolution:
         assert resolved.provider == expected_provider
         assert resolved.external_place_id == expected_id
         assert resolved.raw_url == short_url
-        assert resolved.canonical_url == target_url
+        if expected_provider == ProviderType.YANDEX:
+            assert resolved.canonical_url == f"https://yandex.ru/maps/org/{expected_id}/"
+        else:
+            assert resolved.canonical_url == target_url
 
     async def test_resolve_short_url_network_error_raises_url_resolution_error(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

@@ -76,6 +76,7 @@ class AnalyticsService:
                 raise ValueError(f"Location {location_id} was not found.")
 
             rating_totals: dict[int, int] = {5: 0, 4: 0, 3: 0, 2: 0, 1: 0}
+            rating_breakdown_providers: list[ProviderType] = []
             average_check_rub: int | None = None
             average_check_text: str | None = None
             rubrics: list[str] = []
@@ -91,8 +92,13 @@ class AnalyticsService:
 
             for source in sorted(location.sources, key=lambda s: s.provider.value):
                 breakdown = source.rating_breakdown or {}
+                source_breakdown_sum = 0
                 for star in (5, 4, 3, 2, 1):
-                    rating_totals[star] += int(breakdown.get(str(star), 0) or 0)
+                    star_count = int(breakdown.get(str(star), 0) or 0)
+                    rating_totals[star] += star_count
+                    source_breakdown_sum += star_count
+                if source_breakdown_sum > 0:
+                    rating_breakdown_providers.append(source.provider)
 
                 meta = _parse_source_metadata(source)
                 if meta is not None:
@@ -280,6 +286,8 @@ class AnalyticsService:
                 branch_count_at_source=branch_count_at_source,
                 ai_summary=ai_summary,
                 rating_distribution=rating_distribution,
+                rating_breakdown_providers=rating_breakdown_providers,
+                rating_breakdown_total=total_breakdown,
                 facts=sorted(
                     facts_by_name.values(),
                     key=lambda f: (-f.total_count, -f.positive_count, f.name.lower()),

@@ -1,17 +1,24 @@
 """Offline unit tests for YandexMapsProvider signature, state-view, and review parsers."""
 
 import json
+import sqlite3
 from datetime import UTC, datetime
 from decimal import Decimal
-from urllib.parse import parse_qsl, urlparse
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, quote, urlencode, urlparse
 
 import pytest
 
 from reviews_agg.db.models import ProviderType
 from reviews_agg.providers.base import CaptchaRequiredError, ProviderParseError
 from reviews_agg.providers.yandex import (
+    YandexMapsProvider,
     build_fetch_reviews_url,
     compute_yandex_signature,
+    extract_rotated_csrf_token,
+    filter_yandex_reviews_page,
+    has_yandex_profile_cookies,
     parse_yandex_review,
     parse_yandex_reviews_response,
     parse_yandex_state_view,
@@ -64,6 +71,24 @@ class TestYandexSignatureAndUrl:
         assert q["ranking"] == "by_time"
         assert q["s"] != "old_sig"
         assert q["s"] == compute_yandex_signature(q)
+
+    def test_compute_yandex_signature_encodes_spaces_as_percent20_not_plus(self) -> None:
+        params = {"q": "Суши Восток", "note": "hello world"}
+        expected_encoded = urlencode(sorted(params.items()), quote_via=quote)
+        assert "%20" in expected_encoded
+        assert "+" not in expected_encoded
+
+        h = 5381
+        for ch in expected_encoded:
+            h = ((h << 5) + h ^ ord(ch)) & 0xFFFFFFFF
+
+        assert compute_yandex_signature(params) == str(h)
+
+        plus_encoded = urlencode(sorted(params.items()))
+        h_plus = 5381
+        for ch in plus_encoded:
+            h_plus = ((h_plus << 5) + h_plus ^ ord(ch)) & 0xFFFFFFFF
+        assert str(h) != str(h_plus)
 
 
 class TestYandexStateViewParser:
@@ -292,3 +317,179 @@ class TestYandexReviewParser:
         )
         assert err_reviews == []
         assert err_params["error"]["code"] == 500
+
+
+class TestYandexHardeningFeatures:
+    """Tests for pinned-review delta guard, CSRF rotation, translations, and profile cookies."""
+
+    def test_delta_filter_ignores_old_pinned_review_and_keeps_fresh_ones(self) -> None:
+        since_dt = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+        raw_items = [
+            {
+                "reviewId": "pinned-old",
+                "rating": 5,
+                "text": "Закреплённый старый отзыв",
+                "updatedTime": "2024-05-01T10:00:00.000Z",
+                "pinned": True,
+            },
+            {
+                "reviewId": "fresh-1",
+                "rating": 4,
+                "text": "Свежий отзыв",
+                "updatedTime": "2026-11-20T12:00:00.000Z",
+                "pinned": False,
+            },
+            {
+                "reviewId": "old-stop",
+                "rating": 3,
+                "text": "Старый обычный отзыв",
+                "updatedTime": "2026-10-15T09:00:00.000Z",
+                "pinned": False,
+            },
+        ]
+        parsed_page = [parse_yandex_review(item) for item in raw_items]
+        seen: set[str] = set()
+
+        filtered, reached_cutoff, hit_max = filter_yandex_reviews_page(
+            parsed_page,
+            since_dt=since_dt,
+            seen_review_ids=seen,
+        )
+
+        assert [r.external_review_id for r in filtered] == ["fresh-1"]
+        assert reached_cutoff is True
+        assert hit_max is False
+
+    def test_delta_filter_pinned_only_old_on_page_does_not_stop_pagination(self) -> None:
+        since_dt = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+        parsed_page = [
+            parse_yandex_review(
+                {
+                    "reviewId": "pinned-old",
+                    "rating": 5,
+                    "text": "Старый пин",
+                    "updatedTime": "2023-01-01T00:00:00.000Z",
+                    "pinned": True,
+                }
+            ),
+            parse_yandex_review(
+                {
+                    "reviewId": "fresh-2",
+                    "rating": 5,
+                    "text": "Свежий",
+                    "updatedTime": "2026-11-10T00:00:00.000Z",
+                    "pinned": False,
+                }
+            ),
+        ]
+        filtered, reached_cutoff, _ = filter_yandex_reviews_page(
+            parsed_page,
+            since_dt=since_dt,
+            seen_review_ids=set(),
+        )
+        assert [r.external_review_id for r in filtered] == ["fresh-2"]
+        assert reached_cutoff is False
+
+    def test_parses_ru_translation_and_preserves_original_text(self) -> None:
+        raw = {
+            "reviewId": "tr-1",
+            "rating": 5,
+            "text": "Harika restoran!",
+            "textLanguage": "tr",
+            "textTranslations": {"ru": "Замечательный ресторан!"},
+            "updatedTime": "2026-11-01T10:00:00.000Z",
+            "videos": [{"id": "vid-1", "videoUrl": "https://example.com/v.mp4"}],
+        }
+        rev = parse_yandex_review(raw)
+        assert rev.text == "Замечательный ресторан!"
+        assert rev.raw_payload["extracted_details"]["original_text"] == "Harika restoran!"
+        assert rev.raw_payload["extracted_details"]["videos"] == [
+            {"id": "vid-1", "videoUrl": "https://example.com/v.mp4"}
+        ]
+
+    async def test_csrf_rotation_retries_with_new_token_and_signature(self) -> None:
+        assert extract_rotated_csrf_token({"csrfToken": "new_tok:2"}) == "new_tok:2"
+        assert (
+            extract_rotated_csrf_token(
+                {"csrfToken": "same:1", "data": {"reviews": []}}
+            )
+            is None
+        )
+
+        provider = YandexMapsProvider(use_persistent_profile=False)
+        calls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, url: str, body: dict) -> None:
+                self.url = url
+                self.status = 200
+                self.headers = {}
+                self._text = json.dumps(body)
+
+            async def text(self) -> str:
+                return self._text
+
+        class _FakeRequest:
+            async def get(self, url: str, **_kwargs):
+                calls.append(url)
+                if len(calls) == 1:
+                    return _FakeResp(url, {"csrfToken": "rotated:999"})
+                return _FakeResp(
+                    url,
+                    {
+                        "data": {
+                            "reviews": [
+                                {
+                                    "reviewId": "ok-after-csrf",
+                                    "rating": 5,
+                                    "text": "Работает",
+                                    "updatedTime": "2026-11-01T10:00:00.000Z",
+                                }
+                            ],
+                            "params": {"page": 2, "totalPages": 2, "count": 60},
+                        }
+                    },
+                )
+
+        fake_ctx = SimpleNamespace(request=_FakeRequest())
+        fake_page = SimpleNamespace(url="https://yandex.com/maps/org/209669242317/reviews/")
+        base_params = {
+            "ajax": "1",
+            "businessId": "209669242317",
+            "csrfToken": "initial:111",
+            "locale": "ru_RU",
+        }
+
+        payload = await provider._fetch_page_with_csrf_retry(
+            fake_ctx,
+            fake_page,
+            "https://yandex.com/maps/api/business/fetchReviews",
+            base_params,
+            page_num=2,
+            ranking="by_time",
+        )
+
+        assert len(calls) == 2
+        assert base_params["csrfToken"] == "rotated:999"
+        q2 = dict(parse_qsl(urlparse(calls[1]).query))
+        assert q2["csrfToken"] == "rotated:999"
+        assert q2["s"] == compute_yandex_signature(q2)
+        assert payload["data"]["reviews"][0]["reviewId"] == "ok-after-csrf"
+
+    def test_has_yandex_profile_cookies_checks_sqlite(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "Default" / "Network" / "Cookies"
+        db_path.parent.mkdir(parents=True)
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT)")
+        conn.execute("INSERT INTO cookies VALUES ('.google.com', 'NID', '1')")
+        conn.commit()
+        conn.close()
+
+        assert has_yandex_profile_cookies(tmp_path) is False
+
+        conn = sqlite3.connect(db_path)
+        conn.execute("INSERT INTO cookies VALUES ('.yandex.ru', 'yandexuid', '123')")
+        conn.commit()
+        conn.close()
+
+        assert has_yandex_profile_cookies(tmp_path) is True

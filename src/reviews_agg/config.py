@@ -21,7 +21,9 @@ class Settings(BaseSettings):
     TWOGIS_API_KEY: str | None = None
     TWOGIS_CATALOG_API_KEY: str | None = None
     YANDEX_CAPTCHA_MODE: Literal["interactive", "solver", "fail"] = "interactive"
-    YANDEX_PROFILE_DIR: str = ".playwright_profile/yandex"
+    YANDEX_PLAYWRIGHT_PROFILE_DIR: str = ".playwright_profile/yandex"
+    YANDEX_USE_PERSISTENT_PROFILE: bool = True
+    YANDEX_PLAYWRIGHT_CHANNEL: str | None = None
     CAPTCHA_SOLVER_API_KEY: str | None = None
     PLAYWRIGHT_HEADLESS: bool = True
     GOOGLE_MAPS_LOCALE: str = "ru"
@@ -34,6 +36,7 @@ class Settings(BaseSettings):
         "TWOGIS_API_KEY",
         "TWOGIS_CATALOG_API_KEY",
         "CAPTCHA_SOLVER_API_KEY",
+        "YANDEX_PLAYWRIGHT_CHANNEL",
         "GOOGLE_PLAYWRIGHT_CHANNEL",
         mode="before",
     )

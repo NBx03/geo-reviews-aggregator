@@ -66,6 +66,7 @@ def build_google_place_url(
 
 _YANDEX_HOSTS = frozenset({"yandex.ru", "yandex.com", "yandex.by", "yandex.kz"})
 _YANDEX_ORG_RE = re.compile(r"/org/(?:[^/]+/)?(\d+)")
+_YANDEX_POI_OID_RE = re.compile(r"(?:^|[?&])oid=(\d+)(?:&|$)")
 _YANDEX_LL_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 
 
@@ -279,6 +280,19 @@ def _parse_google(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
     )
 
 
+def _extract_yandex_oid_from_poi_uri(poi_uri: str) -> str | None:
+    decoded = unquote(poi_uri).strip()
+    if not decoded:
+        return None
+    inner_query = urlparse(decoded).query
+    for candidate in parse_qs(inner_query).get("oid", []):
+        oid_match = _NUMERIC_ID_RE.match(candidate)
+        if oid_match:
+            return oid_match.group(1)
+    regex_match = _YANDEX_POI_OID_RE.search(decoded)
+    return regex_match.group(1) if regex_match else None
+
+
 def _parse_yandex(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
     parsed = urlparse(canonical_url)
     query_params = parse_qs(parsed.query)
@@ -287,7 +301,15 @@ def _parse_yandex(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
     org_match = _YANDEX_ORG_RE.search(parsed.path)
     if org_match:
         org_id = org_match.group(1)
-    else:
+
+    if org_id is None:
+        for poi_candidate in query_params.get("poi[uri]", []):
+            extracted = _extract_yandex_oid_from_poi_uri(poi_candidate)
+            if extracted is not None:
+                org_id = extracted
+                break
+
+    if org_id is None:
         for candidate in query_params.get("oid", []):
             oid_match = _NUMERIC_ID_RE.match(candidate)
             if oid_match:
@@ -308,10 +330,11 @@ def _parse_yandex(canonical_url: str, raw_url: str) -> ResolvedLocationUrl:
             latitude = float(ll_match.group(2))
             break
 
+    normalized_canonical = f"https://yandex.ru/maps/org/{org_id}/"
     return ResolvedLocationUrl(
         provider=ProviderType.YANDEX,
         raw_url=raw_url,
-        canonical_url=canonical_url,
+        canonical_url=normalized_canonical,
         external_place_id=org_id,
         latitude=latitude,
         longitude=longitude,
