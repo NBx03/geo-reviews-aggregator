@@ -1359,3 +1359,189 @@ async def test_sync_organization_only_unsynced(session_factory) -> None:
         assert empty_results == []
     finally:
         await _cleanup_org(session_factory, org_name)
+
+
+async def test_incomplete_google_pagination_never_marks_completed(session_factory) -> None:
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from reviews_agg.db.models import LocationSource, ProviderType, Review, SyncMode, SyncStatus
+    from reviews_agg.providers.base import BaseReviewProvider, ReviewPage
+    from reviews_agg.schemas.domain import NormalizedSummary, ProviderFetchResult
+
+    org_name = "Test Org Incomplete Pagination"
+    summary = NormalizedSummary(
+        provider=ProviderType.GOOGLE,
+        external_place_id="cid:980351204175102844",
+        canonical_url="https://www.google.com/maps?cid=980351204175102844",
+        rating=Decimal("4.9"),
+        ratings_count=1174,
+    )
+
+    class _CutOffGoogleProvider(BaseReviewProvider):
+        supports_streaming = True
+
+        async def iter_pages(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            start_offset: int = 0,
+            start_cursor: str | None = None,
+            since_dt=None,
+            max_reviews=None,
+        ):
+            yield ReviewPage(
+                reviews=[_build_test_review(f"cut-{i}") for i in range(1, 11)],
+                offset=0,
+                next_offset=10,
+                has_more=True,
+                summary=summary,
+                next_cursor="CURSOR_PAGE_2",
+                limited_view=False,
+            )
+
+        async def fetch(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            since_dt=None,
+            max_reviews=None,
+        ) -> ProviderFetchResult:
+            return ProviderFetchResult(summary=summary, reviews=[])
+
+    service = SyncService(session_factory, providers={ProviderType.GOOGLE: _CutOffGoogleProvider()})
+
+    try:
+        location, sources = await service.add_location_with_urls(
+            org_name,
+            "Сыроварня Тест",
+            ["https://www.google.com/maps?cid=980351204175102844"],
+        )
+        source_id = sources[0].id
+
+        report = await service.sync_location(location.id, mode=SyncMode.FULL)
+        src_report = report.sources[0]
+        assert src_report.fetched == 10
+        assert src_report.status == SyncStatus.PARTIAL
+        assert src_report.stop_reason == "incomplete_pagination"
+        assert src_report.backfill_completed is False
+        assert src_report.deleted == 0
+
+        async with session_factory() as session:
+            db_source = await session.get(LocationSource, source_id)
+            assert db_source is not None
+            assert db_source.backfill_completed is False
+            assert db_source.backfill_offset == 10
+            assert db_source.backfill_cursor == "CURSOR_PAGE_2"
+
+            saved_ids = list(
+                (
+                    await session.execute(
+                        select(Review.external_review_id).where(
+                            Review.location_source_id == source_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(saved_ids) == 10
+    finally:
+        await _cleanup_org(session_factory, org_name)
+
+
+async def test_google_max_reviews_preserves_backfill_cursor_and_resumes(session_factory) -> None:
+    from decimal import Decimal
+
+    from reviews_agg.db.models import LocationSource, ProviderType, SyncMode, SyncStatus
+    from reviews_agg.providers.base import BaseReviewProvider, ReviewPage
+    from reviews_agg.schemas.domain import NormalizedSummary, ProviderFetchResult
+
+    org_name = "Test Org Google Max Reviews Resume"
+    summary = NormalizedSummary(
+        provider=ProviderType.GOOGLE,
+        external_place_id="cid:980351204175102999",
+        canonical_url="https://www.google.com/maps?cid=980351204175102999",
+        rating=Decimal("4.8"),
+        ratings_count=200,
+    )
+
+    class _PagedGoogleProvider(BaseReviewProvider):
+        supports_streaming = True
+
+        async def iter_pages(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            start_offset: int = 0,
+            start_cursor: str | None = None,
+            since_dt=None,
+            max_reviews=None,
+        ):
+            if start_offset == 0:
+                yield ReviewPage(
+                    reviews=[_build_test_review(f"mr-{i}") for i in range(1, 3)],
+                    offset=0,
+                    next_offset=2,
+                    has_more=True,
+                    summary=summary,
+                    next_cursor="CUR_2",
+                    limited_view=False,
+                )
+            else:
+                yield ReviewPage(
+                    reviews=[_build_test_review(f"mr-{i}") for i in range(3, 5)],
+                    offset=2,
+                    next_offset=4,
+                    has_more=False,
+                    summary=summary,
+                    next_cursor=None,
+                    limited_view=False,
+                )
+
+        async def fetch(
+            self,
+            external_place_id: str,
+            canonical_url: str,
+            *,
+            since_dt=None,
+            max_reviews=None,
+        ) -> ProviderFetchResult:
+            return ProviderFetchResult(summary=summary, reviews=[])
+
+    service = SyncService(session_factory, providers={ProviderType.GOOGLE: _PagedGoogleProvider()})
+
+    try:
+        location, sources = await service.add_location_with_urls(
+            org_name,
+            "Точка Курсор",
+            ["https://www.google.com/maps?cid=980351204175102999"],
+        )
+        source_id = sources[0].id
+
+        r1 = await service.sync_location(location.id, mode=SyncMode.FULL, max_reviews=2)
+        s1 = r1.sources[0]
+        assert s1.status == SyncStatus.SUCCESS
+        assert s1.stop_reason == "max_reviews"
+        assert s1.backfill_completed is False
+        assert s1.inserted == 2
+
+        async with session_factory() as session:
+            db_source = await session.get(LocationSource, source_id)
+            assert db_source is not None
+            assert db_source.backfill_offset == 2
+            assert db_source.backfill_cursor == "CUR_2"
+
+        r2 = await service.sync_location(location.id, mode=SyncMode.DELTA, max_reviews=2)
+        s2 = r2.sources[0]
+        assert s2.status == SyncStatus.SUCCESS
+        assert s2.stop_reason == "completed"
+        assert s2.backfill_completed is True
+        assert s2.inserted == 2
+        assert s2.updated == 0
+    finally:
+        await _cleanup_org(session_factory, org_name)

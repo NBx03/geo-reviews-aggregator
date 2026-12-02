@@ -600,6 +600,24 @@ def finalize_reviews(
     return deduped
 
 
+def is_limited_view_response(
+    reviews_count: int,
+    next_token: str | None,
+    ratings_count: int | None,
+    *,
+    dom_limited: bool = False,
+) -> bool:
+    """Return True when Google Maps truncates reviews under Limited View."""
+    if dom_limited:
+        return True
+    if next_token is not None:
+        return False
+    total_ratings = ratings_count or 0
+    return (total_ratings > 5 and reviews_count <= 5) or (
+        total_ratings > 20 and reviews_count <= 10
+    )
+
+
 def _parse_rating_and_count(header_text: str | None) -> tuple[Decimal | None, int | None]:
     if not header_text:
         return None, None
@@ -729,6 +747,7 @@ class GoogleMapsProvider(BaseReviewProvider):
         captured_templates: list[_CapturedRpcTemplate] = []
         capture_tasks: list[asyncio.Task[None]] = []
         capture_enabled = True
+        skip_rpc_capture = False
 
         async with async_playwright() as pw:
             browser: Any = None
@@ -777,11 +796,11 @@ class GoogleMapsProvider(BaseReviewProvider):
                             preview_place_texts.append(text)
 
                 async def _read_reviews_rpc(resp: Any) -> None:
-                    if not capture_enabled:
+                    if not capture_enabled or skip_rpc_capture:
                         return
                     with contextlib.suppress(Exception):
                         text = await resp.text()
-                        if capture_enabled and text:
+                        if capture_enabled and not skip_rpc_capture and text:
                             captured_rpc_texts.append(text)
 
                 def _on_response(resp: Any) -> None:
@@ -789,6 +808,8 @@ class GoogleMapsProvider(BaseReviewProvider):
                     if "/maps/preview/place" in url:
                         capture_tasks.append(asyncio.create_task(_read_preview(resp)))
                     elif "listugcposts" in url or "rpcids=qv9Egd" in url:
+                        if skip_rpc_capture:
+                            return
                         req = resp.request
                         if "rpcids=qv9Egd" in url and req.method == "POST" and req.post_data:
                             captured_templates.append(
@@ -877,37 +898,17 @@ class GoogleMapsProvider(BaseReviewProvider):
                     next_token = batch_token
 
                 dom_limited = bool(dom_reviews_info["limited_view_detected"])
-                is_limited_view = dom_limited or (
-                    next_token is None and (ratings_count or 0) > 5 and len(initial_reviews) <= 5
+                is_limited_view = is_limited_view_response(
+                    len(initial_reviews),
+                    next_token,
+                    ratings_count,
+                    dom_limited=dom_limited,
                 )
                 summary.metadata.extra["authenticated_profile"] = (
                     self.use_persistent_profile
                     and has_saved_auth_session(self.profile_dir)
                     and not is_limited_view
                 )
-
-                if start_cursor and not is_limited_view and template is not None:
-                    resumed_text = await self._replay_qv9egd(
-                        page,
-                        template,
-                        page_size=20,
-                        cursor=start_cursor,
-                        sort_code=2,
-                    )
-                    resumed_ok = False
-                    if resumed_text:
-                        with contextlib.suppress(ProviderParseError):
-                            res_reviews, res_token = parse_listugcposts_payload(resumed_text)
-                            if res_reviews or res_token:
-                                initial_reviews = res_reviews
-                                next_token = res_token
-                                resumed_ok = True
-                    if not resumed_ok:
-                        logger.warning(
-                            "Google Maps start_cursor could not be resumed for %s; "
-                            "falling back to page 1.",
-                            external_place_id,
-                        )
 
                 if is_limited_view:
                     # Try one extra replay with sort_code=1 to gather up to ~10 unique reviews.
@@ -916,19 +917,23 @@ class GoogleMapsProvider(BaseReviewProvider):
                         max_reviews is None or len(merged_reviews) < max_reviews
                     ):
                         extra_sort_code = 1 if sort_newest_active else 2
-                        extra_text = await self._replay_qv9egd(
-                            page,
-                            template,
-                            page_size=20,
-                            cursor="",
-                            sort_code=extra_sort_code,
-                        )
+                        skip_rpc_capture = True
+                        try:
+                            extra_text = await self._replay_qv9egd(
+                                page,
+                                template,
+                                page_size=20,
+                                cursor="",
+                                sort_code=extra_sort_code,
+                            )
+                        finally:
+                            skip_rpc_capture = False
                         if extra_text:
                             with contextlib.suppress(ProviderParseError):
                                 extra_reviews, _ = parse_listugcposts_payload(extra_text)
                                 merged_reviews.extend(extra_reviews)
 
-                    page_reviews, reached_since, _ = self._filter_batch(
+                    page_reviews, reached_since, _, _ = self._filter_batch(
                         merged_reviews,
                         seen_ids=seen_ids,
                         since_dt=normalized_since,
@@ -960,13 +965,46 @@ class GoogleMapsProvider(BaseReviewProvider):
                     )
                     return
 
+                skip_remaining = 0
+                if start_cursor and template is not None:
+                    skip_rpc_capture = True
+                    try:
+                        resumed_text = await self._replay_qv9egd(
+                            page,
+                            template,
+                            page_size=20,
+                            cursor=start_cursor,
+                            sort_code=2 if sort_newest_active else 1,
+                        )
+                    finally:
+                        skip_rpc_capture = False
+                    resumed_ok = False
+                    if resumed_text:
+                        with contextlib.suppress(ProviderParseError):
+                            res_reviews, res_token = parse_listugcposts_payload(resumed_text)
+                            if res_reviews or res_token:
+                                initial_reviews = res_reviews
+                                next_token = res_token
+                                resumed_ok = True
+                    if not resumed_ok:
+                        skip_remaining = max(0, start_offset)
+                        logger.warning(
+                            "Google Maps start_cursor could not be resumed directly for %s; "
+                            "fast-forwarding DOM scroll by %s reviews.",
+                            external_place_id,
+                            skip_remaining,
+                        )
+                elif start_offset > 0:
+                    skip_remaining = start_offset
+
                 # Full cursor-based pagination (authenticated profile / non-limited session)
-                first_page_reviews, reached_since, hit_max = self._filter_batch(
+                first_page_reviews, reached_since, hit_max, skip_remaining = self._filter_batch(
                     initial_reviews,
                     seen_ids=seen_ids,
                     since_dt=normalized_since,
                     max_reviews=max_reviews,
                     already_collected=0,
+                    skip_remaining=skip_remaining,
                 )
                 all_collected.extend(first_page_reviews)
                 avg_rub, avg_text, sub_avgs = aggregate_review_insights(all_collected)
@@ -977,7 +1015,7 @@ class GoogleMapsProvider(BaseReviewProvider):
                     summary.metadata.extra["sub_ratings_avg"] = sub_avgs
                 summary.metadata.extra["limited_view"] = False
 
-                has_more = bool(next_token) and not reached_since and not hit_max
+                has_more = bool(next_token) and not reached_since
                 first_next_offset = offset + len(first_page_reviews)
                 yield ReviewPage(
                     reviews=first_page_reviews,
@@ -991,52 +1029,78 @@ class GoogleMapsProvider(BaseReviewProvider):
                 )
                 offset = first_next_offset
 
-                while has_more and next_token is not None:
+                while not hit_max and has_more and next_token is not None:
                     if self.scroll_delay_sec > 0:
                         await asyncio.sleep(self.scroll_delay_sec)
 
-                    raw_next: str | None = None
-                    if template is not None:
-                        raw_next = await self._replay_qv9egd(
-                            page,
-                            template,
-                            page_size=20,
-                            cursor=next_token,
-                            sort_code=2 if sort_newest_active else 1,
+                    raw_batches = await self._scroll_for_next_rpcs(
+                        page,
+                        captured_texts=captured_rpc_texts,
+                        capture_tasks=capture_tasks,
+                    )
+                    used_replay = False
+                    if not raw_batches and template is not None:
+                        skip_rpc_capture = True
+                        try:
+                            replayed = await self._replay_qv9egd(
+                                page,
+                                template,
+                                page_size=20,
+                                cursor=next_token,
+                                sort_code=2 if sort_newest_active else 1,
+                            )
+                        finally:
+                            skip_rpc_capture = False
+                        if replayed:
+                            raw_batches = [replayed]
+                            used_replay = True
+
+                    if not raw_batches:
+                        logger.warning(
+                            "Google Maps pagination stalled before EOF for %s (next_token=%s).",
+                            external_place_id,
+                            next_token,
                         )
-
-                    if not raw_next:
-                        # Fallback to DOM scroll if direct fetch returned empty
-                        prev_len = len(captured_rpc_texts)
-                        scrolled = await self._scroll_reviews_container(page)
-                        await page.wait_for_timeout(int(self.scroll_delay_sec * 1000))
-                        if capture_tasks:
-                            await asyncio.gather(*capture_tasks, return_exceptions=True)
-                            capture_tasks.clear()
-                        if scrolled and len(captured_rpc_texts) > prev_len:
-                            raw_next = captured_rpc_texts[-1]
-
-                    if not raw_next:
                         break
 
-                    try:
-                        batch_reviews, new_token = parse_listugcposts_payload(raw_next)
-                    except ProviderParseError:
+                    batch_reviews: list[NormalizedReview] = []
+                    new_token: str | None = None
+                    parse_failed = False
+                    for raw_next in raw_batches:
+                        try:
+                            parsed_batch, parsed_token = parse_listugcposts_payload(raw_next)
+                        except ProviderParseError:
+                            parse_failed = True
+                            break
+                        batch_reviews.extend(parsed_batch)
+                        new_token = parsed_token
+
+                    if parse_failed or not batch_reviews:
+                        logger.warning(
+                            "Google Maps pagination stopped on %s empty/unparseable batch for %s.",
+                            "replay" if used_replay else "DOM scroll",
+                            external_place_id,
+                        )
                         break
 
-                    page_reviews, reached_since, hit_max = self._filter_batch(
+                    page_reviews, reached_since, hit_max, skip_remaining = self._filter_batch(
                         batch_reviews,
                         seen_ids=seen_ids,
                         since_dt=normalized_since,
                         max_reviews=max_reviews,
                         already_collected=len(all_collected),
+                        skip_remaining=skip_remaining,
                     )
-                    if not page_reviews and new_token == next_token:
+                    if not page_reviews and skip_remaining == 0 and new_token == next_token:
+                        logger.warning(
+                            "Google Maps pagination repeated unchanged token for %s; stopping.",
+                            external_place_id,
+                        )
                         break
 
                     all_collected.extend(page_reviews)
                     next_token = new_token
-                    has_more = bool(next_token) and not reached_since and not hit_max
+                    has_more = bool(next_token) and not reached_since
                     next_offset = offset + len(page_reviews)
 
                     yield ReviewPage(
@@ -1137,15 +1201,21 @@ class GoogleMapsProvider(BaseReviewProvider):
         since_dt: datetime | None,
         max_reviews: int | None,
         already_collected: int,
-    ) -> tuple[list[NormalizedReview], bool, bool]:
+        skip_remaining: int = 0,
+    ) -> tuple[list[NormalizedReview], bool, bool, int]:
         filtered: list[NormalizedReview] = []
         reached_since = False
         hit_max = False
+        remaining_to_skip = max(0, skip_remaining)
 
         for rev in reviews:
             if rev.external_review_id in seen_ids:
                 continue
             seen_ids.add(rev.external_review_id)
+
+            if remaining_to_skip > 0:
+                remaining_to_skip -= 1
+                continue
 
             effective_dt = rev.edited_at or rev.published_at
             if since_dt is not None and effective_dt is not None and effective_dt < since_dt:
@@ -1157,7 +1227,7 @@ class GoogleMapsProvider(BaseReviewProvider):
                 hit_max = True
                 break
 
-        return filtered, reached_since, hit_max
+        return filtered, reached_since, hit_max, remaining_to_skip
 
     def _raise_if_captcha(self, url: str) -> None:
         if "/sorry/" in url or "sorry/index" in url:
@@ -1295,6 +1365,15 @@ class GoogleMapsProvider(BaseReviewProvider):
         captured_texts: list[str],
         capture_tasks: list[asyncio.Task[None]],
     ) -> bool:
+        if not captured_texts:
+            await self._wait_for_new_captures(
+                page,
+                captured_texts=captured_texts,
+                capture_tasks=capture_tasks,
+                prev_len=0,
+                max_wait_ms=4000,
+            )
+
         sort_btn = page.locator(
             "button[aria-haspopup='true']:has-text('Самые релевантные'), "
             "button[aria-haspopup='true']:has-text('Most relevant'), "
@@ -1302,17 +1381,22 @@ class GoogleMapsProvider(BaseReviewProvider):
             "button[aria-label*='Sort']"
         ).last
 
+        with contextlib.suppress(Exception):
+            await sort_btn.wait_for(state="visible", timeout=5000)
+
         if not await sort_btn.count() or not await sort_btn.is_visible():
             return False
 
         await sort_btn.click()
-        await page.wait_for_timeout(500)
 
         newest_item = page.locator(
             "[role='menuitemradio']:has-text('Сначала новые'), "
             "[role='menuitemradio']:has-text('Новые'), "
             "[role='menuitemradio']:has-text('Newest')"
         ).first
+        with contextlib.suppress(Exception):
+            await newest_item.wait_for(state="visible", timeout=3000)
+
         if not await newest_item.count() or not await newest_item.is_visible():
             return False
 
@@ -1322,25 +1406,88 @@ class GoogleMapsProvider(BaseReviewProvider):
         captured_texts.clear()
 
         await newest_item.click()
-        await page.wait_for_timeout(1500)
+        await self._wait_for_new_captures(
+            page,
+            captured_texts=captured_texts,
+            capture_tasks=capture_tasks,
+            prev_len=0,
+            max_wait_ms=5000,
+        )
         return True
 
-    async def _scroll_reviews_container(self, page: Any) -> bool:
+    async def _wait_for_new_captures(
+        self,
+        page: Any,
+        *,
+        captured_texts: list[str],
+        capture_tasks: list[asyncio.Task[None]],
+        prev_len: int,
+        max_wait_ms: int = 3000,
+    ) -> list[str]:
+        elapsed = 0
+        step_ms = 150
+        while elapsed <= max_wait_ms:
+            if capture_tasks:
+                await asyncio.gather(*capture_tasks, return_exceptions=True)
+                capture_tasks.clear()
+            if len(captured_texts) > prev_len:
+                return captured_texts[prev_len:]
+            await page.wait_for_timeout(step_ms)
+            elapsed += step_ms
+        if capture_tasks:
+            await asyncio.gather(*capture_tasks, return_exceptions=True)
+            capture_tasks.clear()
+        return captured_texts[prev_len:]
+
+    async def _scroll_for_next_rpcs(
+        self,
+        page: Any,
+        *,
+        captured_texts: list[str],
+        capture_tasks: list[asyncio.Task[None]],
+    ) -> list[str]:
+        prev_len = len(captured_texts)
+        max_wait_ms = max(3000, int(self.scroll_delay_sec * 1000) + 1800)
+
+        for attempt in range(2):
+            scrolled = await self._scroll_reviews_container(
+                page,
+                nudge_up=(attempt > 0),
+            )
+            batches = await self._wait_for_new_captures(
+                page,
+                captured_texts=captured_texts,
+                capture_tasks=capture_tasks,
+                prev_len=prev_len,
+                max_wait_ms=max_wait_ms if attempt == 0 else 2500,
+            )
+            if batches:
+                return batches
+            if not scrolled and attempt == 0:
+                continue
+        return []
+
+    async def _scroll_reviews_container(self, page: Any, *, nudge_up: bool = False) -> bool:
         return bool(
             await page.evaluate(
-                """() => {
+                """(nudgeUp) => {
                     const containers = Array.from(
                         document.querySelectorAll('div.m6QErb.DxyBCb.kA9KIf.dS8AEf')
                     );
                     for (const el of containers) {
                         const hasReview = el.querySelector('[data-review-id]');
                         if (hasReview && el.scrollHeight > el.clientHeight) {
+                            if (nudgeUp) {
+                                el.scrollTop = Math.max(0, el.scrollTop - 300);
+                            }
                             const prev = el.scrollTop;
                             el.scrollTop = el.scrollHeight;
-                            return el.scrollTop > prev;
+                            el.dispatchEvent(new Event('scroll', { bubbles: true }));
+                            return el.scrollTop > prev || nudgeUp;
                         }
                     }
                     return false;
-                }"""
+                }""",
+                nudge_up,
             )
         )

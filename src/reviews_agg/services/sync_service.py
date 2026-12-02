@@ -561,7 +561,11 @@ class SyncService:
                 final_backfill_completed = source.backfill_completed
                 final_backfill_offset = source.backfill_offset
                 final_backfill_cursor = source.backfill_cursor
-            elif max_reviews is not None and last_has_more:
+            elif (
+                max_reviews is not None
+                and last_has_more
+                and total_fetched >= max_reviews
+            ):
                 status = SyncStatus.SUCCESS
                 stop_reason = "max_reviews"
                 if is_backfill_run:
@@ -572,6 +576,12 @@ class SyncService:
                     final_backfill_completed = source.backfill_completed
                     final_backfill_offset = source.backfill_offset
                     final_backfill_cursor = source.backfill_cursor
+            elif last_has_more:
+                status = SyncStatus.PARTIAL
+                stop_reason = "incomplete_pagination"
+                final_backfill_completed = False
+                final_backfill_offset = last_next_offset
+                final_backfill_cursor = last_next_cursor
             else:
                 status = SyncStatus.SUCCESS
                 stop_reason = "completed"

@@ -15,6 +15,7 @@ from reviews_agg.providers.google import (
     build_qv9egd_replay_body,
     finalize_reviews,
     has_saved_auth_session,
+    is_limited_view_response,
     parse_listugcposts_payload,
     parse_preview_place_payload,
     strip_xssi_prefix,
@@ -409,3 +410,19 @@ class TestGoogleRichMetadataAndReplay:
         conn.commit()
         conn.close()
         assert has_saved_auth_session(tmp_path) is True
+
+    def test_limited_view_response_catches_truncated_ten_review_cutoff(self) -> None:
+        assert is_limited_view_response(10, None, 1174) is True
+        assert is_limited_view_response(5, None, 22) is True
+        assert is_limited_view_response(10, "TOKEN_PAGE_2", 1174) is False
+        assert is_limited_view_response(8, None, 8) is False
+        assert is_limited_view_response(20, None, 200, dom_limited=True) is True
+
+    def test_empty_qv9egd_replay_envelope_returns_empty_and_no_token(self) -> None:
+        empty_rpc = (
+            ")]}'\n136\n"
+            '[["wrb.fr","qv9Egd","[null,null,null,null,null,true]",null,null,null,"generic"]]\n'
+        )
+        reviews, token = parse_listugcposts_payload(empty_rpc)
+        assert reviews == []
+        assert token is None
