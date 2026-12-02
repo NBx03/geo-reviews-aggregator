@@ -4,7 +4,7 @@ import csv
 import io
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -16,7 +16,10 @@ from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 from sqlalchemy import (
     DateTime,
+    Float,
+    Integer,
     and_,
+    cast,
     delete,
     exists,
     func,
@@ -92,6 +95,36 @@ _TEXT_LENGTH_EXPR = TEXT_LENGTH_EXPR
 _HAS_TEXT_EXPR = HAS_TEXT_EXPR
 _HAS_PHOTOS_EXPR = HAS_PHOTOS_EXPR
 _HAS_REPLY_EXPR = HAS_REPLY_EXPR
+_DAY_OF_WEEK_EXPR = func.extract("isodow", func.timezone("UTC", EFFECTIVE_DATE_EXPR)).cast(
+    Integer
+)
+_VALID_REPLY_TIME_CLAUSE = and_(
+    HAS_REPLY_EXPR,
+    Review.published_at.is_not(None),
+    REPLY_AT_EXPR.is_not(None),
+    REPLY_AT_EXPR >= Review.published_at,
+)
+_REPLY_TIME_HOURS_EXPR = func.extract("epoch", REPLY_AT_EXPR - Review.published_at) / 3600.0
+_EXPORT_HEADERS = [
+    "id",
+    "organization_name",
+    "location_name",
+    "provider",
+    "source_subprovider",
+    "external_review_id",
+    "rating",
+    "author_name",
+    "text",
+    "published_at",
+    "edited_at",
+    "photos_count",
+    "has_reply",
+    "official_reply_text",
+    "official_reply_at",
+    "is_deleted_at_source",
+    "first_seen_at",
+    "updated_at",
+]
 _WAS_EDITED_EXPR = exists(
     select(ReviewHistory.id).where(
         ReviewHistory.review_id == Review.id,
@@ -361,6 +394,28 @@ class ReviewQueryService:
         if filters.max_text_length is not None:
             clauses.append(_TEXT_LENGTH_EXPR <= filters.max_text_length)
 
+        if filters.min_reply_time_hours is not None or filters.max_reply_time_hours is not None:
+            clauses.append(_VALID_REPLY_TIME_CLAUSE)
+            if filters.min_reply_time_hours is not None:
+                clauses.append(_REPLY_TIME_HOURS_EXPR >= filters.min_reply_time_hours)
+            if filters.max_reply_time_hours is not None:
+                clauses.append(_REPLY_TIME_HOURS_EXPR <= filters.max_reply_time_hours)
+
+        if filters.days_of_week is not None:
+            clauses.append(_DAY_OF_WEEK_EXPR.in_(filters.days_of_week))
+
+        if filters.sub_rating_aspect and filters.sub_rating_aspect.strip():
+            aspect = filters.sub_rating_aspect.strip()
+            sub_val_text = Review.raw_payload["extracted_details"]["sub_ratings"][aspect].astext
+            clauses.append(sub_val_text.is_not(None))
+            if filters.min_sub_rating is not None or filters.max_sub_rating is not None:
+                clauses.append(sub_val_text.op("~")(r"^[0-9]+(\.[0-9]+)?$"))
+                sub_val_num = cast(sub_val_text, Float)
+                if filters.min_sub_rating is not None:
+                    clauses.append(sub_val_num >= float(filters.min_sub_rating))
+                if filters.max_sub_rating is not None:
+                    clauses.append(sub_val_num <= float(filters.max_sub_rating))
+
         return clauses
 
     def _compile_condition(self, cond: ReviewFilterCondition) -> ColumnElement[bool]:
@@ -407,6 +462,9 @@ class ReviewQueryService:
             if op == "ne":
                 return or_(_SUBPROVIDER_EXPR.is_(None), col != str(val).strip().lower())
 
+        if field == "reply_time_hours":
+            return self._compile_reply_time_condition(op, val)
+
         column_map: dict[str, tuple[ColumnElement[Any], bool]] = {
             "provider": (LocationSource.provider, False),
             "rating": (Review.rating, False),
@@ -415,6 +473,7 @@ class ReviewQueryService:
             "text": (Review.text, True),
             "author_name": (Review.author_name, True),
             "text_length": (_TEXT_LENGTH_EXPR, False),
+            "day_of_week": (_DAY_OF_WEEK_EXPR, False),
         }
         col, is_nullable = column_map[field]
 
@@ -498,13 +557,32 @@ class ReviewQueryService:
             return col <= dt
         raise ValueError(f"Unsupported datetime operator: {op}")
 
+    def _compile_reply_time_condition(self, op: str, val: Any) -> ColumnElement[bool]:
+        if op == "in":
+            targets = [float(item) for item in val]
+            return and_(_VALID_REPLY_TIME_CLAUSE, _REPLY_TIME_HOURS_EXPR.in_(targets))
+        target = float(val)
+        if op == "eq":
+            return and_(_VALID_REPLY_TIME_CLAUSE, _REPLY_TIME_HOURS_EXPR == target)
+        if op == "ne":
+            return and_(_VALID_REPLY_TIME_CLAUSE, _REPLY_TIME_HOURS_EXPR != target)
+        if op == "gt":
+            return and_(_VALID_REPLY_TIME_CLAUSE, _REPLY_TIME_HOURS_EXPR > target)
+        if op == "gte":
+            return and_(_VALID_REPLY_TIME_CLAUSE, _REPLY_TIME_HOURS_EXPR >= target)
+        if op == "lt":
+            return and_(_VALID_REPLY_TIME_CLAUSE, _REPLY_TIME_HOURS_EXPR < target)
+        if op == "lte":
+            return and_(_VALID_REPLY_TIME_CLAUSE, _REPLY_TIME_HOURS_EXPR <= target)
+        raise ValueError(f"Unsupported reply_time_hours operator: {op}")
+
     def _coerce_condition_value(self, field: str, op: str, val: Any) -> Any:
         def _convert_single(item: Any) -> Any:
             if field == "provider":
                 return ProviderType(item)
             if field == "location_id":
                 return item if isinstance(item, UUID) else UUID(str(item))
-            if field in {"rating", "text_length"}:
+            if field in {"rating", "text_length", "day_of_week"}:
                 return int(item)
             return str(item)
 
@@ -738,6 +816,100 @@ class ReviewQueryService:
             ],
         )
 
+    def _format_export_row(
+        self,
+        item: ReviewListItem,
+        *,
+        raw_text: bool = False,
+    ) -> list[Any]:
+        reply_text = item.official_reply.text if item.official_reply else ""
+        reply_at = (
+            item.official_reply.replied_at.isoformat()
+            if item.official_reply and item.official_reply.replied_at
+            else ""
+        )
+        values = [
+            str(item.id),
+            sanitize_spreadsheet_cell(item.organization_name),
+            sanitize_spreadsheet_cell(item.location_name),
+            item.provider.value,
+            sanitize_spreadsheet_cell(item.source_subprovider),
+            sanitize_spreadsheet_cell(item.external_review_id),
+            item.rating,
+            sanitize_spreadsheet_cell(item.author_name),
+            sanitize_spreadsheet_cell(item.text),
+            item.published_at.isoformat() if item.published_at else "",
+            item.edited_at.isoformat() if item.edited_at else "",
+            len(item.media),
+            bool(item.official_reply),
+            sanitize_spreadsheet_cell(reply_text),
+            reply_at,
+            item.is_deleted_at_source,
+            item.first_seen_at.isoformat(),
+            item.updated_at.isoformat(),
+        ]
+        if raw_text:
+            return ["" if v is None else str(v) for v in values]
+        return values
+
+    async def stream_export_reviews(
+        self,
+        filters: ReviewFilterParams,
+        *,
+        export_format: Literal["csv", "jsonl"] = "csv",
+        max_rows: int = MAX_EXPORT_ROWS,
+        batch_size: int = 500,
+    ) -> AsyncIterator[bytes]:
+        """Stream filtered reviews in fixed-size database batches for O(1) memory export."""
+        capped_limit = max(1, min(max_rows, MAX_EXPORT_ROWS))
+        where_clauses = self._build_filter_clauses(filters)
+        order_by = self._build_order_by(filters.sort_by, filters.sort_order)
+
+        if export_format == "csv":
+            header_buf = io.StringIO()
+            csv.writer(header_buf).writerow(_EXPORT_HEADERS)
+            yield header_buf.getvalue().encode("utf-8-sig")
+
+        fetched = 0
+        async with self.session_factory() as session:
+            while fetched < capped_limit:
+                chunk_limit = min(batch_size, capped_limit - fetched)
+                stmt = (
+                    select(Review, LocationSource, Location, Organization)
+                    .join(LocationSource, Review.location_source_id == LocationSource.id)
+                    .join(Location, LocationSource.location_id == Location.id)
+                    .join(Organization, Location.organization_id == Organization.id)
+                    .where(*where_clauses)
+                    .order_by(*order_by)
+                    .limit(chunk_limit)
+                    .offset(filters.offset + fetched)
+                )
+                rows = (await session.execute(stmt)).all()
+                if not rows:
+                    break
+
+                items = [_map_review_item(r[0], r[1], r[2], r[3]) for r in rows]
+                if export_format == "csv":
+                    chunk_buf = io.StringIO()
+                    writer = csv.writer(chunk_buf)
+                    for item in items:
+                        writer.writerow(self._format_export_row(item, raw_text=True))
+                    yield chunk_buf.getvalue().encode("utf-8")
+                else:
+                    lines = [
+                        json.dumps(item.model_dump(mode="json"), ensure_ascii=False)
+                        .replace("\u2028", "\\u2028")
+                        .replace("\u2029", "\\u2029")
+                        .replace("\u0085", "\\u0085")
+                        + "\n"
+                        for item in items
+                    ]
+                    yield "".join(lines).encode("utf-8")
+
+                fetched += len(rows)
+                if len(rows) < chunk_limit:
+                    break
+
     async def export_reviews(
         self,
         filters: ReviewFilterParams,
@@ -745,7 +917,23 @@ class ReviewQueryService:
         export_format: ExportFormat = "csv",
         max_rows: int = MAX_EXPORT_ROWS,
     ) -> tuple[bytes, str, str]:
-        """Export filtered reviews (up to 10,000 rows) as CSV, XLSX, or JSON bytes."""
+        """Export filtered reviews (up to 10,000 rows) as CSV, XLSX, JSON, or JSONL bytes."""
+        if export_format in {"csv", "jsonl"}:
+            chunks = [
+                chunk
+                async for chunk in self.stream_export_reviews(
+                    filters,
+                    export_format=export_format,  # type: ignore[arg-type]
+                    max_rows=max_rows,
+                )
+            ]
+            media_type = (
+                "text/csv; charset=utf-8"
+                if export_format == "csv"
+                else "application/x-ndjson; charset=utf-8"
+            )
+            return b"".join(chunks), media_type, f"reviews_export.{export_format}"
+
         capped_limit = max(1, min(max_rows, MAX_EXPORT_ROWS))
         where_clauses = self._build_filter_clauses(filters)
 
@@ -772,70 +960,6 @@ class ReviewQueryService:
             ).encode("utf-8")
             return payload, "application/json; charset=utf-8", "reviews_export.json"
 
-        headers = [
-            "id",
-            "organization_name",
-            "location_name",
-            "provider",
-            "source_subprovider",
-            "external_review_id",
-            "rating",
-            "author_name",
-            "text",
-            "published_at",
-            "edited_at",
-            "photos_count",
-            "has_reply",
-            "official_reply_text",
-            "official_reply_at",
-            "is_deleted_at_source",
-            "first_seen_at",
-            "updated_at",
-        ]
-
-        def _row_values(item: ReviewListItem, *, raw_text: bool = False) -> list[Any]:
-            reply_text = item.official_reply.text if item.official_reply else ""
-            reply_at = (
-                item.official_reply.replied_at.isoformat()
-                if item.official_reply and item.official_reply.replied_at
-                else ""
-            )
-            values = [
-                str(item.id),
-                sanitize_spreadsheet_cell(item.organization_name),
-                sanitize_spreadsheet_cell(item.location_name),
-                item.provider.value,
-                sanitize_spreadsheet_cell(item.source_subprovider),
-                sanitize_spreadsheet_cell(item.external_review_id),
-                item.rating,
-                sanitize_spreadsheet_cell(item.author_name),
-                sanitize_spreadsheet_cell(item.text),
-                item.published_at.isoformat() if item.published_at else "",
-                item.edited_at.isoformat() if item.edited_at else "",
-                len(item.media),
-                bool(item.official_reply),
-                sanitize_spreadsheet_cell(reply_text),
-                reply_at,
-                item.is_deleted_at_source,
-                item.first_seen_at.isoformat(),
-                item.updated_at.isoformat(),
-            ]
-            if raw_text:
-                return ["" if v is None else str(v) for v in values]
-            return values
-
-        if export_format == "csv":
-            buffer = io.StringIO()
-            writer = csv.writer(buffer)
-            writer.writerow(headers)
-            for item in items:
-                writer.writerow(_row_values(item, raw_text=True))
-            return (
-                buffer.getvalue().encode("utf-8-sig"),
-                "text/csv; charset=utf-8",
-                "reviews_export.csv",
-            )
-
         wb = openpyxl.Workbook()
         ws = wb.active
         assert ws is not None
@@ -845,15 +969,15 @@ class ReviewQueryService:
         header_font = Font(bold=True)
         wrap_alignment = Alignment(wrap_text=True, vertical="top")
 
-        ws.append(headers)
-        for col_idx in range(1, len(headers) + 1):
+        ws.append(_EXPORT_HEADERS)
+        for col_idx in range(1, len(_EXPORT_HEADERS) + 1):
             cell = ws.cell(row=1, column=col_idx)
             cell.font = header_font
             cell.alignment = Alignment(vertical="center")
 
-        max_widths = [len(h) for h in headers]
+        max_widths = [len(h) for h in _EXPORT_HEADERS]
         for row_idx, item in enumerate(items, start=2):
-            row_vals = _row_values(item, raw_text=False)
+            row_vals = self._format_export_row(item, raw_text=False)
             ws.append(row_vals)
             for col_idx, val in enumerate(row_vals, start=1):
                 cell = ws.cell(row=row_idx, column=col_idx)
@@ -948,11 +1072,23 @@ class ReviewQueryService:
 
     async def ensure_organization_exists(self, org_identifier: str) -> str:
         """Verify that an organization exists by UUID or name and return its canonical name."""
+        name, _, _ = await self.get_organization_sync_targets(org_identifier)
+        return name
+
+    async def get_organization_sync_targets(
+        self,
+        org_identifier: str,
+    ) -> tuple[str, list[UUID], list[ProviderType]]:
+        """Return canonical org name, branch UUIDs, and attached providers for locking."""
         async with self.session_factory() as session:
             org = await get_organization_with_locations(session, org_identifier)
             if org is None:
                 raise ValueError(f"Organization '{org_identifier}' was not found.")
-            return org.name
+            loc_ids = [loc.id for loc in org.locations]
+            providers = list(
+                dict.fromkeys(src.provider for loc in org.locations for src in loc.sources)
+            )
+            return org.name, loc_ids, providers
 
     async def list_sync_runs(
         self,

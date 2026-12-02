@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Response, status
 
-from reviews_agg.api.dependencies import get_query_service
+from reviews_agg.api.dependencies import get_query_service, verify_api_key
 from reviews_agg.schemas.api import DoctorResponse, HealthResponse
 from reviews_agg.services.query_service import ReviewQueryService
 
@@ -32,6 +32,7 @@ async def health_check(
 @router.get(
     "/api/v1/health/doctor",
     response_model=DoctorResponse,
+    dependencies=[Depends(verify_api_key)],
     summary="Environment & provider diagnostics",
     description=(
         "Return sanitized diagnostics for PostgreSQL, Alembic, entity counts, "

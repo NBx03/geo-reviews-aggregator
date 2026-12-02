@@ -74,6 +74,29 @@ def parse_ratings(raw_values: list[str] | None) -> list[int] | None:
     return parsed
 
 
+def parse_days_of_week(raw_values: list[str] | None) -> list[int] | None:
+    """Parse ISO weekdays (1=Mon .. 7=Sun) from repeated or comma-separated query values."""
+    parts = split_csv_values(raw_values)
+    if parts is None:
+        return None
+    parsed: list[int] = []
+    for item in parts:
+        try:
+            day_val = int(item)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid day_of_week '{item}'; expected integer 1..7.",
+            ) from exc
+        if day_val < 1 or day_val > 7:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"day_of_week '{day_val}' must be between 1 and 7.",
+            )
+        parsed.append(day_val)
+    return parsed
+
+
 def analytics_filters_dep(
     org_id: Annotated[UUID | None, Query(description="Filter by organization UUID.")] = None,
     org_name: Annotated[

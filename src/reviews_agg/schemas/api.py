@@ -33,7 +33,7 @@ ReviewSortField = Literal[
 ]
 SortOrder = Literal["desc", "asc"]
 DeletedFilterMode = Literal["active", "deleted", "all"]
-ExportFormat = Literal["csv", "xlsx", "json"]
+ExportFormat = Literal["csv", "xlsx", "json", "jsonl"]
 
 DSLField = Literal[
     "provider",
@@ -49,6 +49,8 @@ DSLField = Literal[
     "is_deleted",
     "source_subprovider",
     "text_length",
+    "day_of_week",
+    "reply_time_hours",
 ]
 DSLOperator = Literal[
     "eq",
@@ -67,7 +69,13 @@ MAX_DSL_DEPTH = 4
 MAX_DSL_NODES = 30
 
 _STRING_DSL_FIELDS = {"provider", "org_name", "text", "author_name", "source_subprovider"}
-_ORDERED_DSL_FIELDS = {"rating", "published_at", "text_length"}
+_ORDERED_DSL_FIELDS = {
+    "rating",
+    "published_at",
+    "text_length",
+    "day_of_week",
+    "reply_time_hours",
+}
 _BOOLEAN_DSL_FIELDS = {"has_reply", "has_photos", "has_text", "is_deleted"}
 _NULLABLE_DSL_FIELDS = {"text", "author_name", "published_at", "source_subprovider"}
 
@@ -282,6 +290,38 @@ class ReviewFilterParams(BaseModel):
         ge=0,
         description="Maximum review text character length.",
     )
+    min_reply_time_hours: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Minimum company reply delay in hours (official_reply_at >= published_at).",
+    )
+    max_reply_time_hours: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Maximum company reply delay in hours (official_reply_at >= published_at).",
+    )
+    days_of_week: list[int] | None = Field(
+        default=None,
+        description="ISO days of week (1=Monday .. 7=Sunday, UTC).",
+        examples=[[6, 7]],
+    )
+    sub_rating_aspect: str | None = Field(
+        default=None,
+        description="Google sub-rating aspect name (e.g. 'Сервис', 'Еда', 'Атмосфера').",
+        examples=["Сервис"],
+    )
+    min_sub_rating: int | None = Field(
+        default=None,
+        ge=1,
+        le=5,
+        description="Minimum score for sub_rating_aspect (1..5).",
+    )
+    max_sub_rating: int | None = Field(
+        default=None,
+        ge=1,
+        le=5,
+        description="Maximum score for sub_rating_aspect (1..5).",
+    )
     sort_by: ReviewSortField = Field(
         default="published_at",
         description="Sort field.",
@@ -303,6 +343,16 @@ class ReviewFilterParams(BaseModel):
                 raise ValueError("Each rating value must be between 1 and 5.")
         return value
 
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_days_of_week(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        for day in value:
+            if day < 1 or day > 7:
+                raise ValueError("Each day_of_week must be between 1 (Mon) and 7 (Sun).")
+        return value
+
     @model_validator(mode="after")
     def validate_ranges(self) -> "ReviewFilterParams":
         if (
@@ -317,6 +367,24 @@ class ReviewFilterParams(BaseModel):
             and self.min_text_length > self.max_text_length
         ):
             raise ValueError("min_text_length cannot exceed max_text_length.")
+        if (
+            self.min_reply_time_hours is not None
+            and self.max_reply_time_hours is not None
+            and self.min_reply_time_hours > self.max_reply_time_hours
+        ):
+            raise ValueError("min_reply_time_hours cannot exceed max_reply_time_hours.")
+        if (
+            self.min_sub_rating is not None
+            and self.max_sub_rating is not None
+            and self.min_sub_rating > self.max_sub_rating
+        ):
+            raise ValueError("min_sub_rating cannot exceed max_sub_rating.")
+        if (self.min_sub_rating is not None or self.max_sub_rating is not None) and not (
+            self.sub_rating_aspect and self.sub_rating_aspect.strip()
+        ):
+            raise ValueError(
+                "sub_rating_aspect is required when filtering by min_sub_rating or max_sub_rating."
+            )
         return self
 
 
@@ -359,7 +427,7 @@ class ReviewFilterCondition(BaseModel):
             if self.field not in _ORDERED_DSL_FIELDS:
                 raise ValueError(
                     f"Operator '{self.op}' is only supported for ordered fields "
-                    "(rating, published_at, text_length)."
+                    "(rating, published_at, text_length, day_of_week, reply_time_hours)."
                 )
             if self.value is None:
                 raise ValueError(f"Operator '{self.op}' requires a non-null value.")
@@ -386,6 +454,16 @@ class ReviewFilterCondition(BaseModel):
         elif self.field == "text_length":
             if isinstance(item, bool) or not isinstance(item, int) or item < 0:
                 raise ValueError("Field 'text_length' requires non-negative integers.")
+        elif self.field == "day_of_week":
+            if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 7):
+                raise ValueError("Field 'day_of_week' requires integers between 1 and 7.")
+        elif self.field == "reply_time_hours":
+            if (
+                isinstance(item, bool)
+                or not isinstance(item, (int, float))
+                or float(item) < 0.0
+            ):
+                raise ValueError("Field 'reply_time_hours' requires a non-negative number.")
         elif self.field == "location_id":
             if isinstance(item, UUID):
                 return

@@ -1,13 +1,17 @@
-"""FastAPI dependency providers and background sync task store."""
+"""FastAPI dependency providers, API key auth, and background sync task store."""
 
+import secrets
 from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request, Security, status
+from fastapi.security import APIKeyHeader
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from reviews_agg.api.sync_guard import SyncConcurrencyGuard
+from reviews_agg.config import settings
 from reviews_agg.db.session import async_session_factory
 from reviews_agg.schemas.api import (
     OrganizationSyncResponse,
@@ -17,6 +21,8 @@ from reviews_agg.schemas.domain import LocationSyncReport
 from reviews_agg.services.analytics_service import AnalyticsService
 from reviews_agg.services.query_service import ReviewQueryService
 from reviews_agg.services.sync_service import SyncService
+
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
 class SyncTaskStore:
@@ -31,16 +37,17 @@ class SyncTaskStore:
         *,
         task_type: Literal["location", "organization"],
         target: str,
+        task_id: UUID | None = None,
     ) -> SyncTaskStatusResponse:
-        task_id = uuid4()
+        resolved_id = task_id or uuid4()
         task = SyncTaskStatusResponse(
-            task_id=task_id,
+            task_id=resolved_id,
             task_type=task_type,
             target=target,
             status="pending",
             created_at=datetime.now(UTC),
         )
-        self._tasks[task_id] = task
+        self._tasks[resolved_id] = task
         while len(self._tasks) > self._max_items:
             self._tasks.popitem(last=False)
         return task
@@ -71,6 +78,20 @@ class SyncTaskStore:
             task.status = "failed"
             task.finished_at = datetime.now(UTC)
             task.error = error
+
+
+def verify_api_key(
+    api_key: Annotated[str | None, Security(_api_key_header)],
+) -> None:
+    """Validate optional X-API-Key header using constant-time comparison."""
+    configured_key = settings.API_KEY
+    if not configured_key:
+        return
+    if not api_key or not secrets.compare_digest(api_key, configured_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-API-Key header",
+        )
 
 
 def get_session_factory() -> async_sessionmaker[AsyncSession]:
@@ -112,3 +133,12 @@ def get_task_store(request: Request) -> SyncTaskStore:
         store = SyncTaskStore()
         request.app.state.sync_task_store = store
     return store
+
+
+def get_sync_guard(request: Request) -> SyncConcurrencyGuard:
+    """Return the application-scoped sync concurrency guard."""
+    guard = getattr(request.app.state, "sync_guard", None)
+    if not isinstance(guard, SyncConcurrencyGuard):
+        guard = SyncConcurrencyGuard()
+        request.app.state.sync_guard = guard
+    return guard

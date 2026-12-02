@@ -269,6 +269,24 @@ class Review(Base):
             "location_source_id",
             sa_text("published_at DESC"),
         ),
+        Index(
+            "ix_reviews_text_trgm",
+            "text",
+            postgresql_using="gin",
+            postgresql_ops={"text": "gin_trgm_ops"},
+        ),
+        Index(
+            "ix_reviews_source_deleted_rating_pub",
+            "location_source_id",
+            "is_deleted_at_source",
+            "rating",
+            sa_text("published_at DESC"),
+        ),
+        Index(
+            "ix_reviews_deleted_pub",
+            "is_deleted_at_source",
+            sa_text("published_at DESC"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

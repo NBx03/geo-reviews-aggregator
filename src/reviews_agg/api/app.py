@@ -4,14 +4,16 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from reviews_agg.api.dependencies import SyncTaskStore
+from reviews_agg.api.dependencies import SyncTaskStore, verify_api_key
 from reviews_agg.api.routers import analytics, health, locations, reviews, sync
+from reviews_agg.api.sync_guard import SyncConcurrencyGuard, SyncConflictError
+from reviews_agg.config import settings
 from reviews_agg.db.session import engine
 from reviews_agg.providers.base import (
     CaptchaRequiredError,
@@ -33,7 +35,7 @@ OPENAPI_TAGS = [
         "name": "Reviews",
         "description": (
             "Universal review filtering, slice aggregations, boolean DSL search (AND/OR/NOT), "
-            "CSV/XLSX/JSON exports, and review change history."
+            "streaming CSV/JSONL/XLSX/JSON exports, and review change history."
         ),
     },
     {
@@ -64,6 +66,8 @@ OPENAPI_TAGS = [
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     if not hasattr(app.state, "sync_task_store"):
         app.state.sync_task_store = SyncTaskStore()
+    if not hasattr(app.state, "sync_guard"):
+        app.state.sync_guard = SyncConcurrencyGuard()
     try:
         yield
     finally:
@@ -71,6 +75,17 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 def _register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(SyncConflictError)
+    async def handle_sync_conflict(_request: Request, exc: SyncConflictError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error_code": "SYNC_IN_PROGRESS",
+                "detail": exc.detail,
+                "active_task_id": exc.active_task_id,
+            },
+        )
+
     @app.exception_handler(ValueError)
     async def handle_value_error(_request: Request, exc: ValueError) -> JSONResponse:
         msg = str(exc) or "Invalid request parameter."
@@ -121,10 +136,15 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(HTTPException)
     async def handle_http_exception(_request: Request, exc: HTTPException) -> JSONResponse:
+        error_code = (
+            "UNAUTHORIZED"
+            if exc.status_code == status.HTTP_401_UNAUTHORIZED
+            else f"HTTP_{exc.status_code}"
+        )
         return JSONResponse(
             status_code=exc.status_code,
             content={
-                "error_code": f"HTTP_{exc.status_code}",
+                "error_code": error_code,
                 "detail": exc.detail,
             },
         )
@@ -153,6 +173,11 @@ def _register_exception_handlers(app: FastAPI) -> None:
         )
 
 
+def _parse_cors_origins(raw_origins: str) -> list[str]:
+    origins = [item.strip() for item in raw_origins.split(",") if item.strip()]
+    return origins or ["*"]
+
+
 def create_app() -> FastAPI:
     """Create and configure the Geo Reviews Aggregator FastAPI application."""
     application = FastAPI(
@@ -166,10 +191,12 @@ def create_app() -> FastAPI:
         lifespan=_lifespan,
     )
     application.state.sync_task_store = SyncTaskStore()
+    application.state.sync_guard = SyncConcurrencyGuard()
 
+    cors_origins = _parse_cors_origins(settings.API_CORS_ORIGINS)
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=cors_origins,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -185,11 +212,12 @@ def create_app() -> FastAPI:
 
     _register_exception_handlers(application)
 
+    api_v1_deps = [Depends(verify_api_key)]
     application.include_router(health.router)
-    application.include_router(reviews.router)
-    application.include_router(locations.router)
-    application.include_router(sync.router)
-    application.include_router(analytics.router)
+    application.include_router(reviews.router, dependencies=api_v1_deps)
+    application.include_router(locations.router, dependencies=api_v1_deps)
+    application.include_router(sync.router, dependencies=api_v1_deps)
+    application.include_router(analytics.router, dependencies=api_v1_deps)
 
     return application
 

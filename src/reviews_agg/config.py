@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     GOOGLE_USE_PERSISTENT_PROFILE: bool = True
     GOOGLE_PLAYWRIGHT_CHANNEL: str | None = None
     LOG_LEVEL: str = "INFO"
+    API_KEY: str | None = None
+    API_CORS_ORIGINS: str = "*"
 
     @field_validator(
         "TWOGIS_API_KEY",
@@ -38,6 +40,7 @@ class Settings(BaseSettings):
         "CAPTCHA_SOLVER_API_KEY",
         "YANDEX_PLAYWRIGHT_CHANNEL",
         "GOOGLE_PLAYWRIGHT_CHANNEL",
+        "API_KEY",
         mode="before",
     )
     @classmethod
