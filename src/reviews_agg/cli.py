@@ -1240,3 +1240,31 @@ def sync_org_cmd(
             notes or "-",
         )
     console.print(table)
+
+
+@app.command("serve")
+def serve_cmd(
+    host: Annotated[str, typer.Option("--host", help="Bind host address.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=1, max=65535, help="Bind port.")] = 8000,
+    reload: Annotated[
+        bool, typer.Option("--reload", help="Enable auto-reload for development.")
+    ] = False,
+) -> None:
+    """Start the FastAPI HTTP server with Uvicorn."""
+    import uvicorn
+
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    f"[bold]Listening on:[/bold] http://{host}:{port}",
+                    f"[bold]Swagger UI:[/bold]  http://{host}:{port}/docs",
+                    f"[bold]ReDoc:[/bold]       http://{host}:{port}/redoc",
+                    f"[bold]Health:[/bold]      http://{host}:{port}/health",
+                ]
+            ),
+            title="Geo Reviews Aggregator API",
+            border_style="cyan",
+        )
+    )
+    uvicorn.run("reviews_agg.api.app:app", host=host, port=port, reload=reload)

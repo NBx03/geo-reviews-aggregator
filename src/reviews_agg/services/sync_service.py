@@ -174,6 +174,15 @@ class SyncService:
                     await upsert_location_source(session, location.id, resolved)
                     for resolved in resolved_urls
                 ]
+                coords_by_provider = {
+                    src.provider: (src.latitude, src.longitude)
+                    for src in sources
+                    if src.latitude is not None and src.longitude is not None
+                }
+                warnings = check_geo_mismatch(coords_by_provider, self.geo_threshold_meters)
+                if warnings:
+                    location.validation_warnings = [w.model_dump(mode="json") for w in warnings]
+                    await session.flush()
 
         return location, sources
 
